@@ -1,14 +1,19 @@
 --[[
-    Coreix Hub • Zombie Edition (zombie.lua)
+    Sypher Hub • Zombie Edition
     - Powered by WindUI
     - Native WindUI minimize support for PC & Mobile
     - Minimizes via [-] topbar button or [RightShift] / [Keybind]
-    - When minimized, WindUI's native OpenButton appears
-    - Features: Session stats, Head Hitbox Expander & Visualizer, Player Mods (Infinite Jump, Instant Use Proximity Prompts), Infinite Yield Anti-AFK, Fullbright/Map visibility, Server tools
+    - Features:
+        * Info: Session stats (FPS, Ping, Players, Server Time)
+        * Main: Head Hitbox Expander & Visualizer, Auto Toss, TP Walk, No Slow Heavy Machine Gun, Melee Aura, Auto Shoot
+        * ESP: Fuel ESP (workspace.DroppedItems), Crates ESP (workspace.Map.Crates)
+        * Player: Infinite Jump, Instant Use Proximity Prompts
+        * Misc: Infinite Yield Anti-AFK, Fullbright, Rejoin, Server Hop
 ]]
 
 local cloneref = (cloneref or clonereference or function(instance) return instance end)
 local Players = cloneref(game:GetService("Players"))
+local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
 local RunService = cloneref(game:GetService("RunService"))
 local UserInputService = cloneref(game:GetService("UserInputService"))
 local MarketplaceService = cloneref(game:GetService("MarketplaceService"))
@@ -17,6 +22,36 @@ local Workspace = cloneref(game:GetService("Workspace"))
 local ProximityPromptService = cloneref(game:GetService("ProximityPromptService"))
 
 local LocalPlayer = Players.LocalPlayer
+
+-- Lifecycle & connection tracking for clean unload
+local scriptUnloaded = false
+local managedConnections = {}
+
+local function trackConnection(conn)
+    if conn then
+        table.insert(managedConnections, conn)
+    end
+    return conn
+end
+
+local function makeVector(x, y, z)
+    if vector and type(vector.create) == "function" then
+        return vector.create(x, y, z)
+    end
+    return Vector3.new(x, y, z)
+end
+
+local function resolveKeyCode(key)
+    if typeof(key) == "EnumItem" and key.EnumType == Enum.KeyCode then
+        return key
+    elseif type(key) == "string" then
+        local cleaned = key:gsub("^Enum%.KeyCode%.", "")
+        if Enum.KeyCode[cleaned] then
+            return Enum.KeyCode[cleaned]
+        end
+    end
+    return nil
+end
 
 -- Clean up any previous custom logo if it existed
 pcall(function()
@@ -48,7 +83,8 @@ do
     if success and result then
         WindUI = result
     else
-        WindUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))()
+        warn("[Sypher Hub] Failed to load WindUI:", result)
+        return
     end
 end
 
@@ -56,17 +92,16 @@ end
 -- 2. Create WindUI Window with Native OpenButton & Topbar
 -- ========================================================
 local Window = WindUI:CreateWindow({
-    Title = "Coreix Hub • Zombie",
-    Author = "by Footagesus • WindUI",
-    Folder = "CoreixHub_Zombie",
+    Title = "Sypher Hub • Zombie",
+    Author = "Sypher Hub",
+    Folder = "SypherHub_Zombie",
     Icon = "solar:danger-triangle-bold",
     NewElements = true,
     HideSearchBar = false,
     ToggleKey = Enum.KeyCode.RightShift,
 
-    -- Native WindUI OpenButton configuration
     OpenButton = {
-        Title = "Open Coreix Zombie Hub",
+        Title = "Open Sypher Hub",
         Icon = "solar:danger-triangle-bold",
         CornerRadius = UDim.new(1, 0),
         StrokeThickness = 2,
@@ -96,7 +131,7 @@ end)
 Window:OnClose(function()
     task.spawn(function()
         task.wait(0.42)
-        if Window.Closed and Window.OpenButtonMain and Window.IsOpenButtonEnabled ~= false then
+        if not scriptUnloaded and Window.Closed and Window.OpenButtonMain and Window.IsOpenButtonEnabled ~= false then
             pcall(function()
                 Window.OpenButtonMain:Visible(true)
             end)
@@ -110,17 +145,6 @@ Window:OnOpen(function()
             Window.OpenButtonMain:Visible(false)
         end
     end)
-end)
-
--- Dedicated Hotkey fallback for PC (RightShift toggle)
-local currentToggleKey = Enum.KeyCode.RightShift
-UserInputService.InputBegan:Connect(function(input, gameProcessed)
-    if gameProcessed then return end
-    if input.KeyCode == currentToggleKey then
-        pcall(function()
-            Window:Toggle()
-        end)
-    end
 end)
 
 -- Topbar Tags
@@ -186,12 +210,13 @@ local fpsParagraph = InfoSection:Paragraph({
 })
 
 -- Live FPS & Ping tracker
-task.spawn(function()
+do
     local frameCount = 0
     local lastTime = tick()
     local currentFps = 60
 
-    RunService.RenderStepped:Connect(function()
+    trackConnection(RunService.RenderStepped:Connect(function()
+        if scriptUnloaded then return end
         frameCount = frameCount + 1
         local now = tick()
         if now - lastTime >= 1 then
@@ -212,10 +237,10 @@ task.spawn(function()
                 fpsParagraph:SetDesc(string.format("FPS: %d  •  Ping: %d ms  •  Players: %d", currentFps, ping, #Players:GetPlayers()))
             end)
         end
-    end)
-end)
+    end))
+end
 
--- Server Time Tracker (Time spent in server)
+-- Server Time Tracker
 local sessionJoinTick = tick()
 local serverTimeParagraph = InfoSection:Paragraph({
     Title = "Time in Server",
@@ -225,7 +250,7 @@ local serverTimeParagraph = InfoSection:Paragraph({
 })
 
 task.spawn(function()
-    while true do
+    while not scriptUnloaded do
         local elapsed = math.floor(tick() - sessionJoinTick)
         local hours = math.floor(elapsed / 3600)
         local minutes = math.floor((elapsed % 3600) / 60)
@@ -261,7 +286,62 @@ pcall(function()
 end)
 
 -- --------------------------------------------------------
--- Tab: Main (Head Hitbox Expander & Hitbox Size)
+-- Shared Entity Filtering (Players, Teammates, Follow)
+-- --------------------------------------------------------
+local function isPlayerCharacter(charModel)
+    if not charModel or not charModel:IsA("Model") then
+        return true
+    end
+    if charModel == LocalPlayer.Character then
+        return true
+    end
+    if Players:FindFirstChild(charModel.Name) then
+        return true
+    end
+    if Players:GetPlayerFromCharacter(charModel) then
+        return true
+    end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player.Character == charModel or player.Name == charModel.Name or player.DisplayName == charModel.Name then
+            return true
+        end
+    end
+    return false
+end
+
+-- Returns true if the entity should be ignored by Head Hitbox Expander & Auto Toss
+local function isIgnoredEntity(charModel)
+    if isPlayerCharacter(charModel) then
+        return true
+    end
+    -- Ignore friendly/companion NPCs that have a "Follow" child (e.g. workspace.Characters[i].Follow)
+    if charModel:FindFirstChild("Follow") ~= nil then
+        return true
+    end
+    return false
+end
+
+local function getEligibleEnemies()
+    local entityList = {}
+    local charactersContainer = Workspace:FindFirstChild("Characters")
+    if charactersContainer then
+        for _, child in ipairs(charactersContainer:GetChildren()) do
+            if child:IsA("Model") and not isIgnoredEntity(child) then
+                table.insert(entityList, child)
+            end
+        end
+    else
+        for _, child in ipairs(Workspace:GetChildren()) do
+            if child:IsA("Model") and child:FindFirstChild("Head") and child:FindFirstChildOfClass("Humanoid") and not isIgnoredEntity(child) then
+                table.insert(entityList, child)
+            end
+        end
+    end
+    return entityList
+end
+
+-- --------------------------------------------------------
+-- Tab: Main (Head Hitbox Expander, Auto Toss, TP Walk)
 -- --------------------------------------------------------
 local MainTabSection = Tabs.Main:Section({ Title = "Hitbox Expander & Visualizer", Opened = true })
 
@@ -276,52 +356,6 @@ local isHitboxExpanderActive = false
 local currentHitboxSize = 10
 local originalHeadAttributes = {}
 
--- Utility to identify if an instance belongs to an actual player
-local function isPlayerCharacter(charModel)
-    if not charModel or not charModel:IsA("Model") then
-        return true
-    end
-    if charModel == LocalPlayer.Character then
-        return true
-    end
-    -- Check if username exists directly in Players service (e.g. workspace.Characters.Sweet_snow54)
-    if Players:FindFirstChild(charModel.Name) then
-        return true
-    end
-    -- Check via Player reference
-    if Players:GetPlayerFromCharacter(charModel) then
-        return true
-    end
-    -- Check against all player usernames and display names
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player.Character == charModel or player.Name == charModel.Name or player.DisplayName == charModel.Name then
-            return true
-        end
-    end
-    return false
-end
-
--- Get non-player entity models from workspace.Characters
-local function getNonPlayerCharacters()
-    local entityList = {}
-    local charactersContainer = Workspace:FindFirstChild("Characters")
-    if charactersContainer then
-        for _, child in ipairs(charactersContainer:GetChildren()) do
-            if child:IsA("Model") and not isPlayerCharacter(child) then
-                table.insert(entityList, child)
-            end
-        end
-    else
-        -- Fallback: check workspace directly if Characters folder does not exist
-        for _, child in ipairs(Workspace:GetChildren()) do
-            if child:IsA("Model") and child:FindFirstChild("Head") and child:FindFirstChildOfClass("Humanoid") and not isPlayerCharacter(child) then
-                table.insert(entityList, child)
-            end
-        end
-    end
-    return entityList
-end
--- Turn off / disable hitbox expander for a single entity (restores head to normal & removes visualizer/fake head)
 local function disableHitboxForEntity(entity)
     if not entity then return end
     pcall(function()
@@ -346,6 +380,8 @@ local function disableHitboxForEntity(entity)
                 head.Size = original.Size
                 head.Transparency = original.Transparency
                 head.CanCollide = original.CanCollide
+                head.CanQuery = original.CanQuery
+                head.CanTouch = original.CanTouch
                 head.Massless = original.Massless
                 if original.Decals then
                     for decal, trans in pairs(original.Decals) do
@@ -360,14 +396,14 @@ local function disableHitboxForEntity(entity)
     end)
 end
 
--- Apply functional hitbox expansion with edge-only wireframe visualizer (no big visible head)
 local function applyHeadHitbox(charModel)
     if not isHitboxExpanderActive then return end
-    if isPlayerCharacter(charModel) then return end
+    if isIgnoredEntity(charModel) then
+        disableHitboxForEntity(charModel)
+        return
+    end
 
     local humanoid = charModel:FindFirstChildOfClass("Humanoid") or charModel:FindFirstChild("Humanoid")
-
-    -- If entity has NO Humanoid inside, or its health is <= 0: turn off hitbox extender for them (never delete/destroy the model)
     if not humanoid or humanoid.Health <= 0 then
         disableHitboxForEntity(charModel)
         return
@@ -376,33 +412,36 @@ local function applyHeadHitbox(charModel)
     local head = charModel:FindFirstChild("Head")
     if not head or not head:IsA("BasePart") then return end
 
-    -- Hook health and status listeners so if health reaches 0 or humanoid is removed, turn off extender for this entity
-    if humanoid and not charModel:FindFirstChild("CoreixDeathCleanup") then
+    if not charModel:FindFirstChild("SypherDeathCleanup") then
         local marker = Instance.new("BoolValue")
-        marker.Name = "CoreixDeathCleanup"
+        marker.Name = "SypherDeathCleanup"
         marker.Parent = charModel
 
         local function checkHealthAndStatus()
-            if not humanoid or humanoid.Health <= 0 then
+            if not humanoid or humanoid.Health <= 0 or charModel:FindFirstChild("Follow") ~= nil then
                 disableHitboxForEntity(charModel)
             end
         end
 
-        humanoid:GetPropertyChangedSignal("Health"):Connect(checkHealthAndStatus)
-        humanoid.Died:Connect(checkHealthAndStatus)
-        humanoid.AncestryChanged:Connect(function(_, parent)
+        trackConnection(humanoid:GetPropertyChangedSignal("Health"):Connect(checkHealthAndStatus))
+        trackConnection(humanoid.Died:Connect(checkHealthAndStatus))
+        trackConnection(humanoid.AncestryChanged:Connect(function(_, parent)
             if not parent then
                 disableHitboxForEntity(charModel)
             end
-        end)
-        charModel.ChildRemoved:Connect(function(child)
+        end))
+        trackConnection(charModel.ChildRemoved:Connect(function(child)
             if child == humanoid then
                 disableHitboxForEntity(charModel)
             end
-        end)
+        end))
+        trackConnection(charModel.ChildAdded:Connect(function(child)
+            if child.Name == "Follow" then
+                disableHitboxForEntity(charModel)
+            end
+        end))
     end
 
-    -- Cache original head properties before modifying
     if not originalHeadAttributes[head] then
         local decalMap = {}
         for _, child in ipairs(head:GetChildren()) do
@@ -415,6 +454,8 @@ local function applyHeadHitbox(charModel)
             Size = head.Size,
             Transparency = head.Transparency,
             CanCollide = head.CanCollide,
+            CanQuery = head.CanQuery,
+            CanTouch = head.CanTouch,
             Massless = head.Massless,
             Decals = decalMap,
         }
@@ -424,8 +465,6 @@ local function applyHeadHitbox(charModel)
     local targetSize = Vector3.new(currentHitboxSize, currentHitboxSize, currentHitboxSize)
 
     pcall(function()
-        -- 1. Create client-side visual dummy head at normal original size
-        -- This ensures the zombie's head visually looks normal and NOT big
         local fakeHead = charModel:FindFirstChild("FakeVisualHead")
         if not fakeHead then
             fakeHead = Instance.new("Part")
@@ -436,7 +475,7 @@ local function applyHeadHitbox(charModel)
             fakeHead.Material = head.Material
             fakeHead.Transparency = original.Transparency
             fakeHead.CanCollide = false
-            fakeHead.CanQuery = false -- Weapons ignore this dummy and hit the expanded physical head
+            fakeHead.CanQuery = false
             fakeHead.CanTouch = false
             fakeHead.Massless = true
 
@@ -462,31 +501,26 @@ local function applyHeadHitbox(charModel)
             fakeHead.Parent = charModel
         end
 
-        -- 2. Expand the actual physical Head for weapon hit registration & make it invisible
         if head.Size ~= targetSize then
             head.Size = targetSize
         end
-        head.Transparency = 1 -- Hide the expanded physical part completely
-        head.CanCollide = false -- Keep collision off so NPCs move smoothly
-        head.CanQuery = true -- Allow weapon raycasts and bullet detection to register hits
+        head.Transparency = 1
+        head.CanCollide = false
+        head.CanQuery = true
         head.CanTouch = true
         head.Massless = true
 
-        -- Hide original decals on the enlarged head so they don't stretch
         for _, child in ipairs(head:GetChildren()) do
             if child:IsA("Decal") then
                 child.Transparency = 1
             end
         end
 
-        -- Clean up any legacy solid BoxHandleAdornment
         local oldBox = head:FindFirstChild("HitboxVisualizer")
         if oldBox then
             oldBox:Destroy()
         end
 
-        -- 3. Edge-only wireframe visualizer: SelectionBox with SurfaceTransparency = 1
-        -- This draws ONLY the 12 bounding box edges (wireframe outline) and NO cube faces
         local edgeBox = head:FindFirstChild("HitboxEdgeVisualizer")
         if not edgeBox or not edgeBox:IsA("SelectionBox") then
             if edgeBox then edgeBox:Destroy() end
@@ -496,13 +530,12 @@ local function applyHeadHitbox(charModel)
         end
         edgeBox.Adornee = head
         edgeBox.Color3 = Color3.fromRGB(255, 30, 30)
-        edgeBox.LineThickness = 0.1 -- Made edge bit thick for clearer visibility
-        edgeBox.SurfaceTransparency = 1 -- Critical: 100% transparent faces, ONLY edges are shown!
+        edgeBox.LineThickness = 0.1
+        edgeBox.SurfaceTransparency = 1
         edgeBox.AlwaysOnTop = true
     end)
 end
 
--- Restore all modified heads to original dimensions, restore visuals, and remove edge boxes
 local function restoreAllHitboxes()
     for head, original in pairs(originalHeadAttributes) do
         pcall(function()
@@ -510,6 +543,8 @@ local function restoreAllHitboxes()
                 head.Size = original.Size
                 head.Transparency = original.Transparency
                 head.CanCollide = original.CanCollide
+                head.CanQuery = original.CanQuery
+                head.CanTouch = original.CanTouch
                 head.Massless = original.Massless
 
                 if original.Decals then
@@ -521,44 +556,40 @@ local function restoreAllHitboxes()
                 end
 
                 local edgeBox = head:FindFirstChild("HitboxEdgeVisualizer")
-                if edgeBox then
-                    edgeBox:Destroy()
-                end
+                if edgeBox then edgeBox:Destroy() end
 
                 local oldBox = head:FindFirstChild("HitboxVisualizer")
-                if oldBox then
-                    oldBox:Destroy()
-                end
+                if oldBox then oldBox:Destroy() end
 
                 local charModel = head.Parent
                 if charModel then
                     local fakeHead = charModel:FindFirstChild("FakeVisualHead")
-                    if fakeHead then
-                        fakeHead:Destroy()
-                    end
+                    if fakeHead then fakeHead:Destroy() end
                 end
             end
         end)
     end
     table.clear(originalHeadAttributes)
 
-    -- Sweep all non-player characters to remove visualizers and fake heads
     pcall(function()
-        local entities = getNonPlayerCharacters()
-        for _, entity in ipairs(entities) do
-            disableHitboxForEntity(entity)
+        local charactersContainer = Workspace:FindFirstChild("Characters")
+        if charactersContainer then
+            for _, entity in ipairs(charactersContainer:GetChildren()) do
+                if entity:IsA("Model") and not isPlayerCharacter(entity) then
+                    disableHitboxForEntity(entity)
+                end
+            end
         end
     end)
 end
 
--- If any children in workspace.Characters do NOT have a Humanoid (or health <= 0), turn off extender for them
 local function syncHitboxEligibility()
     local charactersContainer = Workspace:FindFirstChild("Characters")
     if charactersContainer then
         for _, child in ipairs(charactersContainer:GetChildren()) do
             if child:IsA("Model") and not isPlayerCharacter(child) then
                 local hum = child:FindFirstChildOfClass("Humanoid") or child:FindFirstChild("Humanoid")
-                if not hum or hum.Health <= 0 then
+                if isIgnoredEntity(child) or not hum or hum.Health <= 0 then
                     disableHitboxForEntity(child)
                 end
             end
@@ -566,11 +597,10 @@ local function syncHitboxEligibility()
     end
 end
 
--- Update all non-player characters in workspace.Characters
 local function updateAllHitboxes()
     syncHitboxEligibility()
     if not isHitboxExpanderActive then return end
-    local entities = getNonPlayerCharacters()
+    local entities = getEligibleEnemies()
     for _, entity in ipairs(entities) do
         local hum = entity:FindFirstChildOfClass("Humanoid") or entity:FindFirstChild("Humanoid")
         if not hum or hum.Health <= 0 then
@@ -579,7 +609,6 @@ local function updateAllHitboxes()
             applyHeadHitbox(entity)
         end
     end
-    -- Clean up dead entities from attribute cache
     for head in pairs(originalHeadAttributes) do
         if not head or not head.Parent then
             originalHeadAttributes[head] = nil
@@ -587,9 +616,8 @@ local function updateAllHitboxes()
     end
 end
 
--- Continuous background sync loop for newly spawned mobs/zombies
 task.spawn(function()
-    while true do
+    while not scriptUnloaded do
         pcall(function()
             syncHitboxEligibility()
             if isHitboxExpanderActive then
@@ -600,33 +628,29 @@ task.spawn(function()
     end
 end)
 
--- Workspace listener for instant detection when new entities spawn
 pcall(function()
-    local charFolder = Workspace:FindFirstChild("Characters")
-    if charFolder then
-        charFolder.ChildAdded:Connect(function(child)
-            if isHitboxExpanderActive then
+    local function hookCharactersFolder(folder)
+        trackConnection(folder.ChildAdded:Connect(function(child)
+            if not scriptUnloaded and isHitboxExpanderActive then
                 task.wait(0.1)
                 applyHeadHitbox(child)
             end
-        end)
+        end))
     end
-    Workspace.ChildAdded:Connect(function(child)
+
+    local charFolder = Workspace:FindFirstChild("Characters")
+    if charFolder then
+        hookCharactersFolder(charFolder)
+    end
+    trackConnection(Workspace.ChildAdded:Connect(function(child)
         if child.Name == "Characters" then
-            child.ChildAdded:Connect(function(entity)
-                if isHitboxExpanderActive then
-                    task.wait(0.1)
-                    applyHeadHitbox(entity)
-                end
-            end)
+            hookCharactersFolder(child)
         end
-    end)
+    end))
 end)
 
--- Slider: Hitbox size (3 to 20) placed ABOVE the toggle
 MainTabSection:Slider({
     Title = "Hitbox Size",
-    Desc = "Adjust the size of the wireframe edge box around the head (3 to 20 studs)",
     Step = 1,
     Value = {
         Min = 3,
@@ -644,55 +668,79 @@ MainTabSection:Slider({
     end,
 })
 
--- Feature Toggle: Head Hitbox Expander
-MainTabSection:Toggle({
+local function setHitboxExpanderState(state)
+    if isHitboxExpanderActive == state then return end
+    isHitboxExpanderActive = state
+    pcall(function()
+        hitboxStatsParagraph:SetDesc(string.format("Head Hitbox Expander: %s  •  Size: %d studs", isHitboxExpanderActive and "Enabled" or "Disabled", currentHitboxSize))
+    end)
+    if state then
+        updateAllHitboxes()
+    else
+        restoreAllHitboxes()
+    end
+end
+
+local hitboxExpanderToggle = MainTabSection:Toggle({
     Title = "Head Hitbox Expander",
-    Desc = "Expands head hit detection with a wireframe edge box without enlarging the visible head",
     Value = false,
     Callback = function(state)
-        isHitboxExpanderActive = state
-        pcall(function()
-            hitboxStatsParagraph:SetDesc(string.format("Head Hitbox Expander: %s  •  Size: %d studs", isHitboxExpanderActive and "Enabled" or "Disabled", currentHitboxSize))
-        end)
-        if state then
-            updateAllHitboxes()
-            WindUI:Notify({
-                Title = "Hitbox Expander Enabled",
-                Content = string.format("Hitbox expanded to %d studs with wireframe edges.", currentHitboxSize),
-                Icon = "solar:box-minimalistic-bold",
-                Duration = 2.5,
-            })
-        else
-            restoreAllHitboxes()
-            WindUI:Notify({
-                Title = "Hitbox Expander Disabled",
-                Content = "Restored head hitboxes and removed wireframe edges.",
-                Icon = "solar:shield-cross-bold",
-                Duration = 2.5,
-            })
-        end
+        setHitboxExpanderState(state)
     end,
 })
 
--- Force Refresh Button
+local hitboxToggleKey = Enum.KeyCode.Q
+local lastHitboxKeybindChange = 0
+
+pcall(function()
+    MainTabSection:Keybind({
+        Title = "Head Hitbox Shortcut",
+        Value = "Q",
+        Callback = function(key)
+            local resolved = resolveKeyCode(key)
+            if resolved and resolved ~= hitboxToggleKey then
+                hitboxToggleKey = resolved
+                lastHitboxKeybindChange = tick()
+            end
+        end,
+    })
+end)
+
+local function toggleHitboxExpanderFromShortcut()
+    local newState = not isHitboxExpanderActive
+    local previousState = isHitboxExpanderActive
+    if hitboxExpanderToggle then
+        pcall(function()
+            if type(hitboxExpanderToggle.Set) == "function" then
+                hitboxExpanderToggle:Set(newState)
+            elseif type(hitboxExpanderToggle.SetValue) == "function" then
+                hitboxExpanderToggle:SetValue(newState)
+            end
+        end)
+    end
+    if isHitboxExpanderActive == previousState then
+        setHitboxExpanderState(newState)
+    end
+end
+
+trackConnection(UserInputService.InputBegan:Connect(function(input)
+    if scriptUnloaded then return end
+    if UserInputService:GetFocusedTextBox() then return end
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    if hitboxToggleKey and input.KeyCode == hitboxToggleKey then
+        task.defer(function()
+            if tick() - lastHitboxKeybindChange < 0.25 then return end
+            toggleHitboxExpanderFromShortcut()
+        end)
+    end
+end))
+
 MainTabSection:Button({
     Title = "Refresh Hitboxes Now",
-    Desc = "Forces an immediate update across all workspace.Characters entities",
     Icon = "solar:refresh-bold",
     Callback = function()
         if isHitboxExpanderActive then
             updateAllHitboxes()
-            WindUI:Notify({
-                Title = "Hitboxes Refreshed",
-                Content = "Updated wireframe edge boxes for all detected NPC characters.",
-                Duration = 2,
-            })
-        else
-            WindUI:Notify({
-                Title = "Expander Not Active",
-                Content = "Turn on Head Hitbox Expander toggle first.",
-                Duration = 2,
-            })
         end
     end,
 })
@@ -700,6 +748,867 @@ MainTabSection:Button({
 pcall(function()
     if MainTabSection.Open then
         MainTabSection:Open()
+    end
+end)
+
+-- --------------------------------------------------------
+-- Tab: Main -> Auto Toss Section (Nearest Enemy)
+-- --------------------------------------------------------
+local AutoTossSection = Tabs.Main:Section({ Title = "Auto Toss", Opened = true })
+
+local isAutoTossActive = false
+
+local function getTossTool()
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    if backpack then
+        local tool = backpack:FindFirstChild("Toss")
+        if tool then return tool end
+    end
+    local char = LocalPlayer.Character
+    if char then
+        local tool = char:FindFirstChild("Toss")
+        if tool then return tool end
+    end
+    return nil
+end
+
+local function isTossOnCooldown(tossTool)
+    if not tossTool then return true end
+
+    -- Check Attribute "Cooldown"
+    local attr = tossTool:GetAttribute("Cooldown")
+    if attr ~= nil then
+        if type(attr) == "number" and attr > 0 then
+            return true
+        elseif type(attr) == "boolean" and attr == true then
+            return true
+        elseif type(attr) == "string" and attr ~= "" and attr ~= "0" then
+            return true
+        end
+    end
+
+    -- Check Child "Cooldown" (ValueBase or non-empty container)
+    local cdChild = tossTool:FindFirstChild("Cooldown")
+    if cdChild then
+        if cdChild:IsA("ValueBase") then
+            local val = cdChild.Value
+            if type(val) == "number" and val > 0 then
+                return true
+            elseif type(val) == "boolean" and val == true then
+                return true
+            elseif type(val) == "string" and val ~= "" and val ~= "0" then
+                return true
+            end
+        elseif #cdChild:GetChildren() > 0 then
+            return true
+        end
+    end
+
+    -- Check Tool.Enabled property
+    if tossTool:IsA("Tool") and tossTool.Enabled == false then
+        return true
+    end
+
+    return false
+end
+
+local function getNearestEnemyPosition()
+    local localChar = LocalPlayer.Character
+    local localRoot = localChar and (localChar:FindFirstChild("HumanoidRootPart") or localChar.PrimaryPart or localChar:FindFirstChild("Head"))
+    if not localRoot then return nil end
+
+    local origin = localRoot.Position
+    local bestPos = nil
+    local shortestDist = math.huge
+
+    for _, entity in ipairs(getEligibleEnemies()) do
+        local hum = entity:FindFirstChildOfClass("Humanoid") or entity:FindFirstChild("Humanoid")
+        if hum and hum.Health > 0 then
+            local targetPart = entity:FindFirstChild("HumanoidRootPart")
+                or entity.PrimaryPart
+                or entity:FindFirstChild("Head")
+                or entity:FindFirstChildWhichIsA("BasePart")
+
+            if targetPart then
+                local dist = (targetPart.Position - origin).Magnitude
+                if dist < shortestDist then
+                    shortestDist = dist
+                    bestPos = targetPart.Position
+                end
+            end
+        end
+    end
+
+    return bestPos
+end
+
+task.spawn(function()
+    while not scriptUnloaded do
+        if isAutoTossActive then
+            pcall(function()
+                local tossTool = getTossTool()
+                if tossTool and not isTossOnCooldown(tossTool) then
+                    local useRemote = tossTool:FindFirstChild("Use")
+                    local targetPos = getNearestEnemyPosition()
+                    if useRemote and useRemote:IsA("RemoteEvent") and targetPos then
+                        local args = {
+                            makeVector(targetPos.X, targetPos.Y, targetPos.Z)
+                        }
+                        useRemote:FireServer(unpack(args))
+                    end
+                end
+            end)
+        end
+        task.wait(0.2)
+    end
+end)
+
+AutoTossSection:Toggle({
+    Title = "Auto Toss",
+    Value = false,
+    Callback = function(state)
+        isAutoTossActive = state
+    end,
+})
+
+pcall(function()
+    if AutoTossSection.Open then
+        AutoTossSection:Open()
+    end
+end)
+
+-- --------------------------------------------------------
+-- Tab: Main -> TP Walk Section (9 studs / 0.5s for 4s)
+-- --------------------------------------------------------
+local TpWalkSection = Tabs.Main:Section({ Title = "TP Walk", Opened = true })
+
+local isTpWalkActive = false
+local tpWalkRunId = 0
+local tpWalkToggleKey = Enum.KeyCode.CapsLock
+local lastTpWalkKeybindChange = 0
+local tpWalkToggle = nil
+
+local function setTpWalkState(state)
+    if isTpWalkActive == state then return end
+    isTpWalkActive = state
+    tpWalkRunId = tpWalkRunId + 1
+    local currentRunId = tpWalkRunId
+
+    if state then
+        task.spawn(function()
+            local startTime = tick()
+            while not scriptUnloaded and isTpWalkActive and tpWalkRunId == currentRunId and (tick() - startTime) < 4 do
+                pcall(function()
+                    local char = LocalPlayer.Character
+                    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                    if hrp then
+                        hrp.CFrame = hrp.CFrame + (hrp.CFrame.LookVector * 9)
+                    end
+                end)
+                task.wait(0.5)
+            end
+
+            -- Auto turn off after 4 seconds if this run is still the active one
+            if not scriptUnloaded and isTpWalkActive and tpWalkRunId == currentRunId then
+                isTpWalkActive = false
+                if tpWalkToggle then
+                    pcall(function()
+                        if type(tpWalkToggle.Set) == "function" then
+                            tpWalkToggle:Set(false)
+                        elseif type(tpWalkToggle.SetValue) == "function" then
+                            tpWalkToggle:SetValue(false)
+                        end
+                    end)
+                end
+            end
+        end)
+    end
+end
+
+tpWalkToggle = TpWalkSection:Toggle({
+    Title = "TP Walk",
+    Value = false,
+    Callback = function(state)
+        setTpWalkState(state)
+    end,
+})
+
+pcall(function()
+    TpWalkSection:Keybind({
+        Title = "TP Walk Shortcut",
+        Value = "CapsLock",
+        Callback = function(key)
+            local resolved = resolveKeyCode(key)
+            if resolved and resolved ~= tpWalkToggleKey then
+                tpWalkToggleKey = resolved
+                lastTpWalkKeybindChange = tick()
+            end
+        end,
+    })
+end)
+
+local function toggleTpWalkFromShortcut()
+    local newState = not isTpWalkActive
+    local previousState = isTpWalkActive
+    if tpWalkToggle then
+        pcall(function()
+            if type(tpWalkToggle.Set) == "function" then
+                tpWalkToggle:Set(newState)
+            elseif type(tpWalkToggle.SetValue) == "function" then
+                tpWalkToggle:SetValue(newState)
+            end
+        end)
+    end
+    if isTpWalkActive == previousState then
+        setTpWalkState(newState)
+    end
+end
+
+trackConnection(UserInputService.InputBegan:Connect(function(input)
+    if scriptUnloaded then return end
+    if UserInputService:GetFocusedTextBox() then return end
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    if tpWalkToggleKey and input.KeyCode == tpWalkToggleKey then
+        task.defer(function()
+            if tick() - lastTpWalkKeybindChange < 0.25 then return end
+            toggleTpWalkFromShortcut()
+        end)
+    end
+end))
+
+pcall(function()
+    if TpWalkSection.Open then
+        TpWalkSection:Open()
+    end
+end)
+
+-- --------------------------------------------------------
+-- Tab: Main -> No Slow Heavy Machine Gun Section
+-- --------------------------------------------------------
+local NoSlowHmgSection = Tabs.Main:Section({ Title = "No Slow Heavy Machine Gun", Opened = true })
+
+local isNoSlowHmgActive = false
+local hmgSpeedApplied = false
+local lastNormalWalkSpeed = 16
+local hmgCharConns = {}
+
+local function clearHmgCharConns()
+    for _, conn in ipairs(hmgCharConns) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(hmgCharConns)
+end
+
+local function getLocalCharacter()
+    if LocalPlayer.Character and LocalPlayer.Character.Parent then
+        return LocalPlayer.Character
+    end
+    local charactersFolder = Workspace:FindFirstChild("Characters")
+    if charactersFolder then
+        return charactersFolder:FindFirstChild(LocalPlayer.Name)
+    end
+    return nil
+end
+
+local function syncNoSlowHmg()
+    local char = getLocalCharacter()
+    local hum = char and (char:FindFirstChildOfClass("Humanoid") or char:FindFirstChild("Humanoid"))
+    if not hum then return end
+
+    local hasHmg = char:FindFirstChild("Heavy Machine Gun") ~= nil
+
+    if isNoSlowHmgActive and hasHmg then
+        if hum.WalkSpeed ~= 26 then
+            hum.WalkSpeed = 26
+        end
+        hmgSpeedApplied = true
+    else
+        if hmgSpeedApplied then
+            hum.WalkSpeed = lastNormalWalkSpeed or 16
+            hmgSpeedApplied = false
+        elseif not hasHmg and hum.WalkSpeed ~= 26 then
+            lastNormalWalkSpeed = hum.WalkSpeed
+        end
+    end
+end
+
+local function bindNoSlowHmgCharacter(char)
+    clearHmgCharConns()
+    if not char or scriptUnloaded then return end
+
+    local function attachHumanoid(hum)
+        if not hum then return end
+        table.insert(hmgCharConns, hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+            if scriptUnloaded then return end
+            if isNoSlowHmgActive and char:FindFirstChild("Heavy Machine Gun") ~= nil then
+                if hum.WalkSpeed ~= 26 then
+                    hum.WalkSpeed = 26
+                end
+                hmgSpeedApplied = true
+            elseif char:FindFirstChild("Heavy Machine Gun") == nil and hum.WalkSpeed ~= 26 then
+                lastNormalWalkSpeed = hum.WalkSpeed
+            end
+        end))
+    end
+
+    local existingHum = char:FindFirstChildOfClass("Humanoid") or char:FindFirstChild("Humanoid")
+    if existingHum then
+        attachHumanoid(existingHum)
+    end
+
+    table.insert(hmgCharConns, char.ChildAdded:Connect(function(child)
+        if scriptUnloaded then return end
+        if child:IsA("Humanoid") then
+            attachHumanoid(child)
+        end
+        if child.Name == "Heavy Machine Gun" then
+            syncNoSlowHmg()
+        end
+    end))
+
+    table.insert(hmgCharConns, char.ChildRemoved:Connect(function(child)
+        if scriptUnloaded then return end
+        if child.Name == "Heavy Machine Gun" then
+            syncNoSlowHmg()
+        end
+    end))
+
+    syncNoSlowHmg()
+end
+
+local function disableNoSlowHmg()
+    isNoSlowHmgActive = false
+    syncNoSlowHmg()
+    clearHmgCharConns()
+end
+
+do
+    local initialChar = getLocalCharacter()
+    if initialChar then
+        bindNoSlowHmgCharacter(initialChar)
+    end
+
+    trackConnection(LocalPlayer.CharacterAdded:Connect(function(char)
+        if not scriptUnloaded then
+            hmgSpeedApplied = false
+            bindNoSlowHmgCharacter(char)
+        end
+    end))
+
+    local function hookCharactersForLocal(folder)
+        trackConnection(folder.ChildAdded:Connect(function(child)
+            if not scriptUnloaded and child.Name == LocalPlayer.Name then
+                hmgSpeedApplied = false
+                bindNoSlowHmgCharacter(child)
+            end
+        end))
+    end
+
+    local charsFolder = Workspace:FindFirstChild("Characters")
+    if charsFolder then
+        hookCharactersForLocal(charsFolder)
+    end
+    trackConnection(Workspace.ChildAdded:Connect(function(child)
+        if child.Name == "Characters" then
+            hookCharactersForLocal(child)
+        end
+    end))
+end
+
+NoSlowHmgSection:Toggle({
+    Title = "No Slow Heavy Machine Gun",
+    Value = false,
+    Callback = function(state)
+        isNoSlowHmgActive = state
+        syncNoSlowHmg()
+    end,
+})
+
+pcall(function()
+    if NoSlowHmgSection.Open then
+        NoSlowHmgSection:Open()
+    end
+end)
+
+-- --------------------------------------------------------
+-- Shared Combat Modules (Bullet & Hitbox)
+-- --------------------------------------------------------
+local BulletModule, HitboxModule
+pcall(function()
+    local modules = ReplicatedStorage:FindFirstChild("Modules")
+    local combat = modules and modules:FindFirstChild("Combat")
+    if combat then
+        if combat:FindFirstChild("Bullet") then
+            BulletModule = require(combat.Bullet)
+        end
+        if combat:FindFirstChild("Hitbox") then
+            HitboxModule = require(combat.Hitbox)
+        end
+    end
+end)
+
+-- --------------------------------------------------------
+-- Tab: Main -> Melee Aura Section (Any Melee Weapon, No Wall Check)
+-- --------------------------------------------------------
+local MeleeAuraSection = Tabs.Main:Section({ Title = "Melee Aura", Opened = true })
+
+local isMeleeAuraActive = false
+local meleeAuraRange = 25
+
+local meleeStatusParagraph = MeleeAuraSection:Paragraph({
+    Title = "Melee Status",
+    Desc = "Melee Aura: Disabled  •  Range: 25 studs",
+    Image = "solar:target-bold",
+    ImageSize = 20,
+})
+
+local function updateMeleeStatus(weaponName)
+    pcall(function()
+        if weaponName then
+            meleeStatusParagraph:SetDesc(string.format(
+                "Melee Aura: %s  •  Weapon: %s  •  Range: %d studs",
+                isMeleeAuraActive and "Enabled" or "Disabled",
+                weaponName,
+                meleeAuraRange
+            ))
+        else
+            meleeStatusParagraph:SetDesc(string.format(
+                "Melee Aura: %s  •  Range: %d studs",
+                isMeleeAuraActive and "Enabled" or "Disabled",
+                meleeAuraRange
+            ))
+        end
+    end)
+end
+
+local function isMeleeWeaponTool(inst)
+    return inst and inst:IsA("Tool") and inst:FindFirstChild("HitTargets") ~= nil and inst:FindFirstChild("Stats") ~= nil
+end
+
+local function getMeleeAuraWeapon()
+    local seen = {}
+    local charCandidates = {
+        LocalPlayer.Character,
+        Workspace:FindFirstChild("Characters") and Workspace.Characters:FindFirstChild(LocalPlayer.Name) or nil,
+    }
+
+    for _, char in ipairs(charCandidates) do
+        if char and not seen[char] then
+            seen[char] = true
+            for _, child in ipairs(char:GetChildren()) do
+                if isMeleeWeaponTool(child) then
+                    return child, char
+                end
+            end
+        end
+    end
+
+    local char = getLocalCharacter()
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    if backpack then
+        for _, child in ipairs(backpack:GetChildren()) do
+            if isMeleeWeaponTool(child) then
+                return child, char
+            end
+        end
+    end
+
+    return nil, char
+end
+
+local function getMeleeAuraTargets(maxRange, maxHit, attackerChar)
+    local localRoot = attackerChar and (attackerChar:FindFirstChild("HumanoidRootPart") or attackerChar.PrimaryPart or attackerChar:FindFirstChild("Head"))
+    if not localRoot then return {} end
+
+    local origin = localRoot.Position
+    local candidates = {}
+
+    for _, entity in ipairs(getEligibleEnemies()) do
+        if not entity:GetAttribute("Dead")
+            and not entity:GetAttribute("Untouchable")
+            and (entity:GetAttribute("ProjectedHealth") or 100) > 0
+            and not (HitboxModule and attackerChar and HitboxModule.OnSameTeam(attackerChar, entity)) then
+            local hum = entity:FindFirstChildOfClass("Humanoid") or entity:FindFirstChild("Humanoid") or entity:FindFirstChild("MockHumanoid")
+            if hum and hum.Health > 0 then
+                local targetPart = entity:FindFirstChild("HumanoidRootPart")
+                    or entity.PrimaryPart
+                    or entity:FindFirstChild("Torso")
+                    or entity:FindFirstChild("Head")
+                    or entity:FindFirstChildWhichIsA("BasePart")
+                if targetPart and targetPart:IsA("BasePart") then
+                    local dist = (targetPart.Position - origin).Magnitude
+                    if dist <= maxRange then
+                        table.insert(candidates, { model = entity, dist = dist })
+                    end
+                end
+            end
+        end
+    end
+
+    if #candidates == 0 then
+        return {}
+    end
+    if #candidates > 1 then
+        table.sort(candidates, function(a, b)
+            return a.dist < b.dist
+        end)
+    end
+
+    local targets = {}
+    for _, cand in ipairs(candidates) do
+        table.insert(targets, cand.model)
+        if #targets >= maxHit then
+            break
+        end
+    end
+    return targets
+end
+
+task.spawn(function()
+    while not scriptUnloaded do
+        if isMeleeAuraActive then
+            local waitTime = 0.25
+            pcall(function()
+                local weapon, char = getMeleeAuraWeapon()
+                if not weapon or not char then return end
+
+                local attrs = weapon.Stats:GetAttributes()
+                if attrs.EnergyUse and (char:GetAttribute("AlienEnergy") or 0) < attrs.EnergyUse then
+                    waitTime = 0.25
+                    return
+                end
+
+                local maxHit = attrs.MaxHit or 3
+                local targets = getMeleeAuraTargets(meleeAuraRange, maxHit, char)
+                if #targets == 0 then
+                    waitTime = 0.15
+                    return
+                end
+
+                local atkSpeed = 1 + (char:GetAttribute("MeleeAttackSpeed") or 0)
+                local windUp = (attrs.WindUp or 0.2) / atkSpeed
+                local endlag = (attrs.Endlag or 0.4) / atkSpeed
+
+                local swingRemote = weapon:FindFirstChild("Swing")
+                local hitRemote = weapon:FindFirstChild("HitTargets")
+
+                if swingRemote and swingRemote:IsA("RemoteEvent") then
+                    swingRemote:FireServer()
+                    if windUp > 0 then
+                        task.wait(windUp)
+                    end
+                end
+
+                if not scriptUnloaded and isMeleeAuraActive and hitRemote and hitRemote:IsA("RemoteEvent") then
+                    local aliveTargets = {}
+                    for _, m in ipairs(targets) do
+                        if m and m.Parent and not m:GetAttribute("Dead") then
+                            local hum = m:FindFirstChildOfClass("Humanoid") or m:FindFirstChild("Humanoid") or m:FindFirstChild("MockHumanoid")
+                            if hum and hum.Health > 0 then
+                                table.insert(aliveTargets, m)
+                            end
+                        end
+                    end
+
+                    if #aliveTargets > 0 then
+                        hitRemote:FireServer(aliveTargets)
+                    end
+                end
+
+                waitTime = math.max(0.05, endlag)
+            end)
+            task.wait(waitTime)
+        else
+            task.wait(0.2)
+        end
+    end
+end)
+
+MeleeAuraSection:Toggle({
+    Title = "Melee Aura",
+    Value = false,
+    Callback = function(state)
+        isMeleeAuraActive = state
+        local weapon = getMeleeAuraWeapon()
+        updateMeleeStatus(weapon and weapon.Name or nil)
+    end,
+})
+
+MeleeAuraSection:Slider({
+    Title = "Attack Range",
+    Step = 1,
+    Value = {
+        Min = 5,
+        Max = 60,
+        Default = 25,
+    },
+    Callback = function(value)
+        meleeAuraRange = value
+        local weapon = getMeleeAuraWeapon()
+        updateMeleeStatus(weapon and weapon.Name or nil)
+    end,
+})
+
+pcall(function()
+    if MeleeAuraSection.Open then
+        MeleeAuraSection:Open()
+    end
+end)
+
+-- --------------------------------------------------------
+-- Tab: Main -> Auto Shoot Section (Wall-Check & Lightweight)
+-- --------------------------------------------------------
+local AutoShootSection = Tabs.Main:Section({ Title = "Auto Shoot", Opened = true })
+
+local isAutoShootActive = false
+local isAutoReloadActive = true
+local autoShootRange = 120
+local autoShootCounters = {}
+
+local shootWallParams = RaycastParams.new()
+shootWallParams.FilterType = Enum.RaycastFilterType.Include
+shootWallParams.RespectCanCollide = true
+shootWallParams.CollisionGroup = "Default"
+
+local function refreshShootWallFilter()
+    local list = {}
+    local map = Workspace:FindFirstChild("Map")
+    local structures = Workspace:FindFirstChild("Structures")
+    if map then table.insert(list, map) end
+    if structures then table.insert(list, structures) end
+    shootWallParams.FilterDescendantsInstances = list
+end
+refreshShootWallFilter()
+
+local function hasShootLineOfSight(origin, targetPos, targetModel)
+    if #shootWallParams.FilterDescendantsInstances == 0 then
+        refreshShootWallFilter()
+    end
+    local offset = targetPos - origin
+    if offset.Magnitude <= 0.1 then
+        return true
+    end
+    local hit = Workspace:Raycast(origin, offset, shootWallParams)
+    if not hit then
+        return true
+    end
+    local inst = hit.Instance
+    if not inst or inst:IsDescendantOf(targetModel) or inst:GetAttribute("BulletUncollidable") then
+        return true
+    end
+    local ancestorModel = inst:FindFirstAncestorOfClass("Model")
+    if ancestorModel and ancestorModel.Name == "Forcefield" then
+        return true
+    end
+    return false
+end
+
+local function getEquippedShootGun()
+    local seen = {}
+    local candidates = {
+        LocalPlayer.Character,
+        Workspace:FindFirstChild("Characters") and Workspace.Characters:FindFirstChild(LocalPlayer.Name) or nil,
+    }
+    for _, char in ipairs(candidates) do
+        if char and not seen[char] then
+            seen[char] = true
+            for _, child in ipairs(char:GetChildren()) do
+                if child:IsA("Tool") and child:FindFirstChild("Shoot") and child:FindFirstChild("Stats") then
+                    return child, char
+                end
+            end
+        end
+    end
+    return nil, getLocalCharacter()
+end
+
+local function getNearestVisibleShootTarget(maxRange, attackerChar, origin)
+    if not origin then return nil, nil end
+    local candidates = {}
+
+    for _, entity in ipairs(getEligibleEnemies()) do
+        if not entity:GetAttribute("Dead")
+            and (entity:GetAttribute("ProjectedHealth") or 100) > 0
+            and not (HitboxModule and attackerChar and HitboxModule.OnSameTeam(attackerChar, entity)) then
+            local hum = entity:FindFirstChildOfClass("Humanoid") or entity:FindFirstChild("Humanoid") or entity:FindFirstChild("MockHumanoid")
+            if hum and hum.Health > 0 then
+                local part = entity:FindFirstChild("Head")
+                    or entity:FindFirstChild("Torso")
+                    or entity:FindFirstChild("HumanoidRootPart")
+                    or entity.PrimaryPart
+                    or entity:FindFirstChildWhichIsA("BasePart")
+                if part and part:IsA("BasePart") then
+                    local dist = (part.Position - origin).Magnitude
+                    if dist <= maxRange then
+                        table.insert(candidates, { model = entity, part = part, dist = dist })
+                    end
+                end
+            end
+        end
+    end
+
+    if #candidates == 0 then
+        return nil, nil
+    end
+    if #candidates > 1 then
+        table.sort(candidates, function(a, b)
+            return a.dist < b.dist
+        end)
+    end
+
+    for _, cand in ipairs(candidates) do
+        if hasShootLineOfSight(origin, cand.part.Position, cand.model) then
+            return cand.model, cand.part
+        end
+    end
+    return nil, nil
+end
+
+local function runAutoShootTick()
+    if not BulletModule then return 0.5 end
+    local gun, char = getEquippedShootGun()
+    if not char or not gun then
+        return 0.25
+    end
+
+    local shootRemote = gun:FindFirstChild("Shoot")
+    local statsObj = gun:FindFirstChild("Stats")
+    if not shootRemote or not shootRemote:IsA("RemoteEvent") or not statsObj then
+        return 0.25
+    end
+
+    local attrs = statsObj:GetAttributes()
+    if attrs.Projectile then
+        return 0.3
+    end
+
+    local charAttrs = char:GetAttributes()
+    local ammo = gun:GetAttribute("Ammo") or 0
+    if ammo <= 0 then
+        local reloadRemote = gun:FindFirstChild("Reload")
+        if isAutoReloadActive and reloadRemote and reloadRemote:IsA("RemoteFunction") then
+            local syncAmmo = gun:FindFirstChild("SyncAmmo")
+            if syncAmmo and syncAmmo:IsA("RemoteEvent") then
+                pcall(function() syncAmmo:FireServer() end)
+            end
+            local ok, newAmmo = pcall(function()
+                return reloadRemote:InvokeServer()
+            end)
+            if ok and type(newAmmo) == "number" and newAmmo > 0 then
+                gun:SetAttribute("Ammo", newAmmo)
+                return 0.05
+            end
+            return 0.35
+        end
+        return 0.3
+    end
+
+    local barrel = gun:FindFirstChild("Barrel")
+    local handle = gun:FindFirstChild("Handle")
+    local root = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+    local origin = (barrel and barrel:IsA("Attachment") and barrel.WorldPosition)
+        or (handle and handle:IsA("BasePart") and handle.Position)
+        or (root and root.Position)
+    if not origin then
+        return 0.2
+    end
+
+    local maxSearchRange = math.min(autoShootRange, attrs.BulletRange or autoShootRange)
+    local targetModel, targetPart = getNearestVisibleShootTarget(maxSearchRange, char, origin)
+    if not targetModel or not targetPart then
+        return 0.2
+    end
+
+    local pellets = attrs.Pellets or 1
+    local shotPayload = {}
+    local hitCount = 0
+
+    for j = 1, pellets do
+        local hitData, rayResult, _, effectResults = BulletModule.BulletHitscan(
+            origin,
+            targetPart.Position,
+            {
+                Attacker = char,
+                Penetration = (attrs.Penetration or 0) + (charAttrs.GunPenetration or 0),
+                HitAllies = attrs.Healing ~= nil,
+                Radius = attrs.BulletRadius or 0,
+                Range = attrs.BulletRange or 1000,
+                RicochetMax = charAttrs.RicochetMax,
+                RicochetChance = charAttrs.RicochetChance,
+            }
+        )
+
+        hitCount += #hitData
+        shotPayload[j] = {
+            Target = (rayResult and rayResult.Position) or targetPart.Position,
+            HitData = hitData,
+            EffectResults = effectResults,
+        }
+
+        for _, fx in ipairs(effectResults) do
+            fx.RayResult = nil
+        end
+    end
+
+    if hitCount > 0 then
+        autoShootCounters[gun] = (autoShootCounters[gun] or 0) + 1
+        gun:SetAttribute("Ammo", math.max(0, ammo - 1))
+        shootRemote:FireServer(origin, shotPayload, 0, autoShootCounters[gun])
+    else
+        return 0.15
+    end
+
+    local fireRate = (attrs.FireRate or 300) * (1 + (charAttrs.FireRate or 0))
+    return math.max(0.06, 60 / fireRate)
+end
+
+task.spawn(function()
+    while not scriptUnloaded do
+        if isAutoShootActive then
+            local waitTime = 0.2
+            local ok, res = pcall(runAutoShootTick)
+            if ok and type(res) == "number" then
+                waitTime = res
+            end
+            task.wait(waitTime)
+        else
+            task.wait(0.25)
+        end
+    end
+end)
+
+AutoShootSection:Toggle({
+    Title = "Auto Shoot",
+    Value = false,
+    Callback = function(state)
+        isAutoShootActive = state
+    end,
+})
+
+AutoShootSection:Toggle({
+    Title = "Auto Reload",
+    Value = true,
+    Callback = function(state)
+        isAutoReloadActive = state
+    end,
+})
+
+AutoShootSection:Slider({
+    Title = "Attack Range",
+    Step = 5,
+    Value = {
+        Min = 10,
+        Max = 300,
+        Default = 120,
+    },
+    Callback = function(value)
+        autoShootRange = value
+    end,
+})
+
+pcall(function()
+    if AutoShootSection.Open then
+        AutoShootSection:Open()
     end
 end)
 
@@ -747,7 +1656,6 @@ local function updateSelectedFuels(options)
         selectedFuels["Nuclear Fuel"] = string.find(options, "Nuclear") ~= nil
     end
 
-    -- Safety check: ensure at least one fuel remains active
     if not selectedFuels["Fuel"] and not selectedFuels["Refined Fuel"] and not selectedFuels["Nuclear Fuel"] then
         selectedFuels["Fuel"] = true
         selectedFuels["Refined Fuel"] = true
@@ -755,12 +1663,10 @@ local function updateSelectedFuels(options)
     end
 end
 
--- Identify dropped fuel types in workspace.DroppedItems
 local function getFuelType(item)
     if not item then return nil end
     local name = string.lower(item.Name or "")
 
-    -- Direct name check
     if string.find(name, "nuclear") then
         return "Nuclear Fuel"
     elseif string.find(name, "refined") then
@@ -769,7 +1675,6 @@ local function getFuelType(item)
         return "Fuel"
     end
 
-    -- Check attributes if set by game
     local attr = item:GetAttribute("ItemName") or item:GetAttribute("Type") or item:GetAttribute("Name")
     if attr then
         local attrLower = string.lower(tostring(attr))
@@ -782,7 +1687,6 @@ local function getFuelType(item)
         end
     end
 
-    -- Check child value objects
     local valObj = item:FindFirstChild("ItemName") or item:FindFirstChild("Type")
     if valObj and valObj:IsA("ValueBase") then
         local valLower = string.lower(tostring(valObj.Value))
@@ -790,7 +1694,7 @@ local function getFuelType(item)
             return "Nuclear Fuel"
         elseif string.find(valLower, "refined") then
             return "Refined Fuel"
-        elseif string.find(valLower, "fuel") then
+        elseif string.find(valLower, "fuel") or string.find(valLower, "gas") then
             return "Fuel"
         end
     end
@@ -802,18 +1706,16 @@ local function isCurrentFuelSelected(fuelType)
     return selectedFuels[fuelType] == true
 end
 
--- Apply high-visibility Chams highlight & Billboard tag with distinct colors
 local function applyFuelHighlight(item, fuelType)
     local fuelColor = (fuelType == "Nuclear Fuel" and Color3.fromRGB(50, 255, 75))
         or (fuelType == "Refined Fuel" and Color3.fromRGB(45, 140, 255))
         or Color3.fromRGB(255, 45, 45)
 
-    -- Highlight (through walls)
-    local hl = item:FindFirstChild("CoreixFuelHighlight")
+    local hl = item:FindFirstChild("SypherFuelHighlight")
     if not hl or not hl:IsA("Highlight") then
         if hl then hl:Destroy() end
         hl = Instance.new("Highlight")
-        hl.Name = "CoreixFuelHighlight"
+        hl.Name = "SypherFuelHighlight"
         hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
         hl.OutlineColor = Color3.fromRGB(255, 255, 255)
         hl.FillTransparency = 0.4
@@ -823,14 +1725,13 @@ local function applyFuelHighlight(item, fuelType)
     end
     hl.FillColor = fuelColor
 
-    -- Billboard text label with fuel name
     local adorneePart = item:IsA("BasePart") and item or item:FindFirstChildWhichIsA("BasePart")
     if adorneePart then
-        local tag = item:FindFirstChild("CoreixFuelTag")
+        local tag = item:FindFirstChild("SypherFuelTag")
         if not tag or not tag:IsA("BillboardGui") then
             if tag then tag:Destroy() end
             tag = Instance.new("BillboardGui")
-            tag.Name = "CoreixFuelTag"
+            tag.Name = "SypherFuelTag"
             tag.Adornee = adorneePart
             tag.Size = UDim2.new(0, 130, 0, 30)
             tag.StudsOffset = Vector3.new(0, 1.8, 0)
@@ -858,15 +1759,13 @@ local function applyFuelHighlight(item, fuelType)
     end
 end
 
--- Remove highlight and tag from an item
 local function removeFuelHighlight(item)
-    local hl = item:FindFirstChild("CoreixFuelHighlight")
+    local hl = item:FindFirstChild("SypherFuelHighlight")
     if hl then hl:Destroy() end
-    local tag = item:FindFirstChild("CoreixFuelTag")
+    local tag = item:FindFirstChild("SypherFuelTag")
     if tag then tag:Destroy() end
 end
 
--- Cleanup all highlights from dropped items
 local function cleanupAllFuelEsp()
     local dropped = Workspace:FindFirstChild("DroppedItems")
     if dropped then
@@ -876,7 +1775,6 @@ local function cleanupAllFuelEsp()
     end
 end
 
--- Update all items currently inside workspace.DroppedItems
 local function updateAllFuelEsp()
     local dropped = Workspace:FindFirstChild("DroppedItems")
     if not dropped then return end
@@ -898,83 +1796,54 @@ local function updateAllFuelEsp()
     end
 end
 
--- Listener for newly dropped fuel items in workspace.DroppedItems
 pcall(function()
-    local dropped = Workspace:FindFirstChild("DroppedItems")
-    if dropped then
-        dropped.ChildAdded:Connect(function(child)
-            if isFuelEspActive then
+    local function hookDroppedFolder(folder)
+        trackConnection(folder.ChildAdded:Connect(function(child)
+            if not scriptUnloaded and isFuelEspActive then
                 task.wait(0.1)
                 local fuelType = getFuelType(child)
                 if fuelType and isCurrentFuelSelected(fuelType) then
                     applyFuelHighlight(child, fuelType)
                 end
             end
-        end)
+        end))
     end
-    Workspace.ChildAdded:Connect(function(child)
+
+    local dropped = Workspace:FindFirstChild("DroppedItems")
+    if dropped then
+        hookDroppedFolder(dropped)
+    end
+    trackConnection(Workspace.ChildAdded:Connect(function(child)
         if child.Name == "DroppedItems" then
-            child.ChildAdded:Connect(function(item)
-                if isFuelEspActive then
-                    task.wait(0.1)
-                    local fuelType = getFuelType(item)
-                    if fuelType and isCurrentFuelSelected(fuelType) then
-                        applyFuelHighlight(item, fuelType)
-                    end
-                end
-            end)
+            hookDroppedFolder(child)
         end
-    end)
+    end))
 end)
 
--- Background periodic refresh for dropped fuel items
 task.spawn(function()
-    while true do
+    while not scriptUnloaded do
         if isFuelEspActive then
-            pcall(function()
-                updateAllFuelEsp()
-            end)
+            pcall(updateAllFuelEsp)
         end
         task.wait(1.5)
     end
 end)
 
--- Switch / Toggle: FUEL ESP (Like Head Hitbox Expander switch)
 FuelESPSection:Toggle({
     Title = "FUEL ESP",
-    Desc = "Highlights dropped fuel items across workspace.DroppedItems",
     Value = false,
     Callback = function(state)
         isFuelEspActive = state
         if state then
             updateAllFuelEsp()
-            local activeNames = {}
-            if selectedFuels["Fuel"] then table.insert(activeNames, "Fuel") end
-            if selectedFuels["Refined Fuel"] then table.insert(activeNames, "Refined") end
-            if selectedFuels["Nuclear Fuel"] then table.insert(activeNames, "Nuclear") end
-
-            WindUI:Notify({
-                Title = "FUEL ESP Enabled",
-                Content = "Tracking: " .. table.concat(activeNames, ", "),
-                Icon = "solar:eye-bold",
-                Duration = 2.5,
-            })
         else
             cleanupAllFuelEsp()
-            WindUI:Notify({
-                Title = "FUEL ESP Disabled",
-                Content = "All fuel highlights turned off.",
-                Icon = "solar:eye-closed-bold",
-                Duration = 2.5,
-            })
         end
     end,
 })
 
--- Extender Dropdown: Select Fuel (Select all of them or at least one)
 FuelESPSection:Dropdown({
     Title = "Select Fuel",
-    Desc = "Extender menu: select all fuels or pick specific types",
     Values = {
         "Fuel [Red]",
         "Refined Fuel [Blue]",
@@ -992,23 +1861,172 @@ FuelESPSection:Dropdown({
         if isFuelEspActive then
             updateAllFuelEsp()
         end
-        local activeNames = {}
-        if selectedFuels["Fuel"] then table.insert(activeNames, "Fuel") end
-        if selectedFuels["Refined Fuel"] then table.insert(activeNames, "Refined") end
-        if selectedFuels["Nuclear Fuel"] then table.insert(activeNames, "Nuclear") end
-
-        WindUI:Notify({
-            Title = "Fuel Selection Updated",
-            Content = "Active: " .. table.concat(activeNames, ", "),
-            Icon = "solar:check-circle-bold",
-            Duration = 2,
-        })
     end,
 })
 
 pcall(function()
     if FuelESPSection.Open then
         FuelESPSection:Open()
+    end
+end)
+
+-- --------------------------------------------------------
+-- Tab: ESP (Crates ESP Section - workspace.Map.Crates)
+-- --------------------------------------------------------
+local CratesESPSection = Tabs.ESP:Section({ Title = "Crates ESP", Opened = true })
+
+local isCratesEspActive = false
+
+local function getCratesFolder()
+    local map = Workspace:FindFirstChild("Map")
+    if not map then return nil end
+    return map:FindFirstChild("Crates")
+end
+
+local function applyCrateHighlight(crate)
+    if not crate then return end
+    local crateColor = Color3.fromRGB(255, 195, 50)
+
+    local hl = crate:FindFirstChild("SypherCrateHighlight")
+    if not hl or not hl:IsA("Highlight") then
+        if hl then hl:Destroy() end
+        hl = Instance.new("Highlight")
+        hl.Name = "SypherCrateHighlight"
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.FillColor = crateColor
+        hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+        hl.FillTransparency = 0.45
+        hl.OutlineTransparency = 0
+        hl.Adornee = crate
+        hl.Parent = crate
+    end
+
+    local adorneePart = crate:IsA("BasePart") and crate or crate:FindFirstChildWhichIsA("BasePart")
+    if adorneePart then
+        local tag = crate:FindFirstChild("SypherCrateTag")
+        if not tag or not tag:IsA("BillboardGui") then
+            if tag then tag:Destroy() end
+            tag = Instance.new("BillboardGui")
+            tag.Name = "SypherCrateTag"
+            tag.Adornee = adorneePart
+            tag.Size = UDim2.new(0, 150, 0, 30)
+            tag.StudsOffset = Vector3.new(0, 2.2, 0)
+            tag.AlwaysOnTop = true
+            tag.MaxDistance = 1500
+
+            local lbl = Instance.new("TextLabel")
+            lbl.Name = "CrateLabel"
+            lbl.Size = UDim2.new(1, 0, 1, 0)
+            lbl.BackgroundTransparency = 1
+            lbl.TextColor3 = crateColor
+            lbl.TextStrokeTransparency = 0.2
+            lbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+            lbl.Font = Enum.Font.GothamBold
+            lbl.TextSize = 12
+            lbl.Parent = tag
+
+            tag.Parent = crate
+        end
+
+        local lbl = tag:FindFirstChild("CrateLabel")
+        if lbl then
+            lbl.Text = "[" .. tostring(crate.Name) .. "]"
+        end
+    end
+end
+
+local function removeCrateHighlight(crate)
+    if not crate then return end
+    local hl = crate:FindFirstChild("SypherCrateHighlight")
+    if hl then hl:Destroy() end
+    local tag = crate:FindFirstChild("SypherCrateTag")
+    if tag then tag:Destroy() end
+end
+
+local function cleanupAllCratesEsp()
+    local cratesFolder = getCratesFolder()
+    if cratesFolder then
+        for _, crate in ipairs(cratesFolder:GetChildren()) do
+            removeCrateHighlight(crate)
+        end
+    end
+end
+
+local function updateAllCratesEsp()
+    local cratesFolder = getCratesFolder()
+    if not cratesFolder then return end
+
+    if not isCratesEspActive then
+        cleanupAllCratesEsp()
+        return
+    end
+
+    for _, crate in ipairs(cratesFolder:GetChildren()) do
+        applyCrateHighlight(crate)
+    end
+end
+
+pcall(function()
+    local function hookCratesFolder(folder)
+        trackConnection(folder.ChildAdded:Connect(function(crate)
+            if not scriptUnloaded and isCratesEspActive then
+                task.wait(0.1)
+                applyCrateHighlight(crate)
+            end
+        end))
+    end
+
+    local function hookMapFolder(mapFolder)
+        local crates = mapFolder:FindFirstChild("Crates")
+        if crates then
+            hookCratesFolder(crates)
+        end
+        trackConnection(mapFolder.ChildAdded:Connect(function(child)
+            if child.Name == "Crates" then
+                hookCratesFolder(child)
+                if not scriptUnloaded and isCratesEspActive then
+                    updateAllCratesEsp()
+                end
+            end
+        end))
+    end
+
+    local map = Workspace:FindFirstChild("Map")
+    if map then
+        hookMapFolder(map)
+    end
+    trackConnection(Workspace.ChildAdded:Connect(function(child)
+        if child.Name == "Map" then
+            hookMapFolder(child)
+        end
+    end))
+end)
+
+task.spawn(function()
+    while not scriptUnloaded do
+        if isCratesEspActive then
+            pcall(updateAllCratesEsp)
+        end
+        task.wait(1.5)
+    end
+end)
+
+CratesESPSection:Toggle({
+    Title = "Crates ESP",
+    Value = false,
+    Callback = function(state)
+        isCratesEspActive = state
+        if state then
+            updateAllCratesEsp()
+        else
+            cleanupAllCratesEsp()
+        end
+    end,
+})
+
+pcall(function()
+    if CratesESPSection.Open then
+        CratesESPSection:Open()
     end
 end)
 
@@ -1037,9 +2055,6 @@ local function updatePlayerStatus()
     end)
 end
 
--- --------------------------------------------------------
--- Infinite Jump (infjump / uninfjump from inf.lua)
--- --------------------------------------------------------
 local infJumpConn = nil
 local infJumpDebounce = false
 
@@ -1073,15 +2088,11 @@ local function disableInfJump()
     infJumpDebounce = false
 end
 
--- --------------------------------------------------------
--- Instant Use (instantpp / uninstantpp from inf.lua)
--- --------------------------------------------------------
 local PromptButtonHoldBegan = nil
 local promptHoldCache = {}
 local promptAddedConn = nil
 
 local function enableInstantUse()
-    -- Disconnect previous if any (uninstantpp)
     if PromptButtonHoldBegan ~= nil then
         PromptButtonHoldBegan:Disconnect()
         PromptButtonHoldBegan = nil
@@ -1099,7 +2110,6 @@ local function enableInstantUse()
             end)
         end)
     else
-        -- Fallback HoldDuration bypass if fireproximityprompt is missing
         for _, prompt in ipairs(Workspace:GetDescendants()) do
             if prompt:IsA("ProximityPrompt") then
                 if promptHoldCache[prompt] == nil then
@@ -1120,7 +2130,6 @@ local function enableInstantUse()
 end
 
 local function disableInstantUse()
-    -- Exactly uninstantpp from inf.lua
     if PromptButtonHoldBegan ~= nil then
         PromptButtonHoldBegan:Disconnect()
         PromptButtonHoldBegan = nil
@@ -1139,58 +2148,30 @@ local function disableInstantUse()
     table.clear(promptHoldCache)
 end
 
--- Toggle: Infinite Jump
 PlayerTabSection:Toggle({
     Title = "Infinite Jump",
-    Desc = "Allows you to jump continuously mid-air before hitting the ground (inf jump)",
     Value = false,
     Callback = function(state)
         isInfJumpActive = state
         updatePlayerStatus()
         if state then
             enableInfJump()
-            WindUI:Notify({
-                Title = "Infinite Jump Enabled",
-                Content = "You can now jump continuously in mid-air.",
-                Icon = "solar:running-round-bold",
-                Duration = 2.5,
-            })
         else
             disableInfJump()
-            WindUI:Notify({
-                Title = "Infinite Jump Disabled",
-                Content = "Restored normal jumping behavior.",
-                Icon = "solar:shield-cross-bold",
-                Duration = 2,
-            })
         end
     end,
 })
 
--- Toggle: Instant Use (instantpp / uninstantpp)
 PlayerTabSection:Toggle({
     Title = "Instant Use",
-    Desc = "Instantly trigger Proximity Prompts with 0 hold time (instantpp / uninstantpp)",
     Value = false,
     Callback = function(state)
         isInstantUseActive = state
         updatePlayerStatus()
         if state then
             enableInstantUse()
-            WindUI:Notify({
-                Title = "Instant Use Enabled",
-                Content = fireproximityprompt and "Instant Proximity Prompts active via fireproximityprompt (inf.lua instantpp)." or "Instant Proximity Prompts active via HoldDuration bypass.",
-                Icon = "solar:bolt-bold",
-                Duration = 2.5,
-            })
         else
             disableInstantUse()
-            WindUI:Notify({
-                Title = "Instant Use Disabled",
-                Content = "Proximity Prompts restored to normal hold times (inf.lua uninstantpp).",
-                Icon = "solar:shield-cross-bold",
-                Duration = 2,
-            })
         end
     end,
 })
@@ -1206,26 +2187,16 @@ end)
 -- --------------------------------------------------------
 local MiscSection = Tabs.Misc:Section({ Title = "Utilities", Opened = true })
 
--- Anti-AFK (Infinite Yield Method)
 local antiAfkConn = nil
 local isAntiAfkActive = false
 
-local function enableAntiAfk(notifyUser)
+local function enableAntiAfk()
     if isAntiAfkActive and antiAfkConn then
-        if notifyUser then
-            WindUI:Notify({
-                Title = "Anti-AFK",
-                Content = "Infinite Yield Anti-AFK is already active!",
-                Icon = "solar:shield-check-bold",
-                Duration = 2.5,
-            })
-        end
         return
     end
 
     isAntiAfkActive = true
 
-    -- Infinite Yield Method: Disconnect/Disable existing Idled connections
     local GC = getconnections or get_signal_cons
     if GC then
         pcall(function()
@@ -1239,7 +2210,6 @@ local function enableAntiAfk(notifyUser)
         end)
     end
 
-    -- Hook Idled event with VirtualUser simulation
     local VirtualUser = cloneref(game:GetService("VirtualUser"))
     antiAfkConn = LocalPlayer.Idled:Connect(function()
         pcall(function()
@@ -1247,55 +2217,35 @@ local function enableAntiAfk(notifyUser)
             VirtualUser:ClickButton2(Vector2.new())
         end)
     end)
-
-    if notifyUser then
-        WindUI:Notify({
-            Title = "Anti-AFK Enabled",
-            Content = "Infinite Yield Anti-AFK activated! Prevents 20-min idle disconnect.",
-            Icon = "solar:shield-check-bold",
-            Duration = 3,
-        })
-    end
 end
 
-local function disableAntiAfk(notifyUser)
+local function disableAntiAfk()
     if antiAfkConn then
         pcall(function() antiAfkConn:Disconnect() end)
         antiAfkConn = nil
     end
     isAntiAfkActive = false
-
-    if notifyUser then
-        WindUI:Notify({
-            Title = "Anti-AFK Disabled",
-            Content = "Anti-AFK has been turned off.",
-            Icon = "solar:shield-cross-bold",
-            Duration = 2.5,
-        })
-    end
 end
 
 local antiAfkToggleRef = nil
 
 antiAfkToggleRef = MiscSection:Toggle({
     Title = "Anti-AFK",
-    Desc = "Prevents 20-minute idle kick (Infinite Yield method)",
     Value = false,
     Callback = function(state)
         if state then
-            enableAntiAfk(true)
+            enableAntiAfk()
         else
-            disableAntiAfk(true)
+            disableAntiAfk()
         end
     end,
 })
 
 MiscSection:Button({
     Title = "Activate Anti-AFK",
-    Desc = "One-click activation for Infinite Yield anti-idle bypass",
     Icon = "solar:shield-check-bold",
     Callback = function()
-        enableAntiAfk(true)
+        enableAntiAfk()
         pcall(function()
             if antiAfkToggleRef and antiAfkToggleRef.Set then
                 antiAfkToggleRef:Set(true)
@@ -1304,38 +2254,39 @@ MiscSection:Button({
     end,
 })
 
--- Fullbright / Night Visibility for dark zombie maps
 local originalBrightness = Lighting.Brightness
 local originalClockTime = Lighting.ClockTime
 local originalFogEnd = Lighting.FogEnd
 local originalGlobalShadows = Lighting.GlobalShadows
 local isFullbrightActive = false
 
+local function setFullbright(state)
+    isFullbrightActive = state
+    pcall(function()
+        if state then
+            Lighting.Brightness = 2
+            Lighting.ClockTime = 14
+            Lighting.FogEnd = 100000
+            Lighting.GlobalShadows = false
+        else
+            Lighting.Brightness = originalBrightness
+            Lighting.ClockTime = originalClockTime
+            Lighting.FogEnd = originalFogEnd
+            Lighting.GlobalShadows = originalGlobalShadows
+        end
+    end)
+end
+
 MiscSection:Toggle({
     Title = "Fullbright / Clear Night Vision",
-    Desc = "Increases map brightness and removes thick fog in dark zombie survival maps",
     Value = false,
     Callback = function(state)
-        isFullbrightActive = state
-        pcall(function()
-            if state then
-                Lighting.Brightness = 2
-                Lighting.ClockTime = 14
-                Lighting.FogEnd = 100000
-                Lighting.GlobalShadows = false
-            else
-                Lighting.Brightness = originalBrightness
-                Lighting.ClockTime = originalClockTime
-                Lighting.FogEnd = originalFogEnd
-                Lighting.GlobalShadows = originalGlobalShadows
-            end
-        end)
+        setFullbright(state)
     end,
 })
 
 MiscSection:Button({
     Title = "Rejoin Current Server",
-    Desc = "Teleports you back into this server",
     Icon = "solar:refresh-bold",
     Callback = function()
         local TeleportService = cloneref(game:GetService("TeleportService"))
@@ -1351,14 +2302,8 @@ MiscSection:Button({
 
 MiscSection:Button({
     Title = "Server Hop",
-    Desc = "Find and join a different server instance",
     Icon = "solar:transfer-horizontal-bold",
     Callback = function()
-        WindUI:Notify({
-            Title = "Server Hop",
-            Content = "Searching for an available server...",
-            Duration = 3,
-        })
         task.spawn(function()
             local HttpService = cloneref(game:GetService("HttpService"))
             local TeleportService = cloneref(game:GetService("TeleportService"))
@@ -1367,13 +2312,15 @@ MiscSection:Button({
 
             local success, res = pcall(function()
                 return requestFunc({
-                    Url = string.format("https://games.roblox.com/v1/games/%s/servers/Public?sortOrder=Desc&limit=100", tostring(game.PlaceId)),
+                    Url = string.format("https://games.roblox.com/v1/games/%s/servers/Public?sortOrder=Asc&limit=100", tostring(game.PlaceId)),
                     Method = "GET"
                 })
             end)
             if success and res and res.Body then
-                local data = HttpService:JSONDecode(res.Body)
-                if data and data.data then
+                local decodeOk, data = pcall(function()
+                    return HttpService:JSONDecode(res.Body)
+                end)
+                if decodeOk and data and data.data then
                     for _, srv in ipairs(data.data) do
                         if srv.id ~= game.JobId and srv.playing < srv.maxPlayers then
                             TeleportService:TeleportToPlaceInstance(game.PlaceId, srv.id, LocalPlayer)
@@ -1399,24 +2346,18 @@ local KeybindSection = Tabs.Settings:Section({ Title = "UI Keybinds & Window Con
 
 KeybindSection:Keybind({
     Title = "Toggle UI Keybind",
-    Desc = "Key to minimize / restore the window",
-    Value = Enum.KeyCode.RightShift,
+    Value = "RightShift",
     Callback = function(key)
-        currentToggleKey = key
+        local resolved = resolveKeyCode(key)
+        if not resolved then return end
         pcall(function()
-            Window:SetToggleKey(key)
+            Window:SetToggleKey(resolved)
         end)
-        WindUI:Notify({
-            Title = "Keybind Changed",
-            Content = "Toggle key set to: " .. tostring(key.Name),
-            Duration = 2,
-        })
     end,
 })
 
 KeybindSection:Button({
     Title = "Minimize Window",
-    Desc = "Minimizes the window into WindUI's OpenButton",
     Icon = "solar:minimize-square-bold",
     Callback = function()
         Window:Close()
@@ -1425,12 +2366,31 @@ KeybindSection:Button({
 
 KeybindSection:Button({
     Title = "Unload / Destroy UI",
-    Desc = "Completely remove the interface and OpenButton",
     Color = Color3.fromHex("#EF4F1D"),
     Icon = "solar:trash-bin-trash-bold",
     Callback = function()
-        pcall(function() cleanupAllFuelEsp() end)
-        pcall(function() restoreAllHitboxes() end)
+        scriptUnloaded = true
+        isHitboxExpanderActive = false
+        isAutoTossActive = false
+        isMeleeAuraActive = false
+        isAutoShootActive = false
+        isTpWalkActive = false
+        isFuelEspActive = false
+        isCratesEspActive = false
+
+        for _, conn in ipairs(managedConnections) do
+            pcall(function() conn:Disconnect() end)
+        end
+        table.clear(managedConnections)
+
+        pcall(disableNoSlowHmg)
+        pcall(disableInfJump)
+        pcall(disableInstantUse)
+        pcall(disableAntiAfk)
+        pcall(function() setFullbright(false) end)
+        pcall(cleanupAllFuelEsp)
+        pcall(cleanupAllCratesEsp)
+        pcall(restoreAllHitboxes)
         pcall(function() Window:Destroy() end)
     end,
 })
@@ -1444,11 +2404,3 @@ end)
 pcall(function()
     Tabs.Main:Select()
 end)
-
--- Welcome Notification
-WindUI:Notify({
-    Title = "Coreix Zombie Hub Loaded!",
-    Content = "Click [-] to minimize to the native WindUI button, or press [RightShift].",
-    Icon = "solar:check-circle-bold",
-    Duration = 3.5,
-})
