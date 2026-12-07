@@ -6,9 +6,12 @@
     - Features:
         * Info: Session stats (FPS, Ping, Players, Server Time)
         * Main: Head Hitbox Expander & Visualizer, Auto Toss, TP Walk, No Slow Heavy Machine Gun, Melee Aura, Auto Shoot
+        * Pick Up: Auto Pickup Item (Ammo, Food, Refuel, Medical, Tools)
+        * Store: Auto Store Backpack (Resources, Fuel, Food, Ammo)
         * ESP: Fuel ESP (workspace.DroppedItems), Crates ESP (workspace.Map.Crates)
         * Player: Infinite Jump, Instant Use Proximity Prompts
         * Misc: Infinite Yield Anti-AFK, Fullbright, Rejoin, Server Hop
+        * Settings: Keybinds, Config Manager (Create/Save/Load/AutoLoad), Theme Selector
 ]]
 
 local cloneref = (cloneref or clonereference or function(instance) return instance end)
@@ -57,8 +60,15 @@ end
 pcall(function()
     local CoreGui = cloneref(game:GetService("CoreGui"))
     for _, child in ipairs(CoreGui:GetChildren()) do
-        if child.Name:match("^WindUI_FloatingLogo_") then
+        if child.Name:match("^WindUI_FloatingLogo_") or child.Name == "SypherHub_QuickButtons" then
             child:Destroy()
+        end
+    end
+    if gethui then
+        for _, child in ipairs(gethui():GetChildren()) do
+            if child.Name == "SypherHub_QuickButtons" then
+                child:Destroy()
+            end
         end
     end
 end)
@@ -128,13 +138,20 @@ pcall(function()
     Window.IsPC = false
 end)
 
+local setQuickButtonsVisible = nil
+
 Window:OnClose(function()
     task.spawn(function()
         task.wait(0.42)
-        if not scriptUnloaded and Window.Closed and Window.OpenButtonMain and Window.IsOpenButtonEnabled ~= false then
-            pcall(function()
-                Window.OpenButtonMain:Visible(true)
-            end)
+        if not scriptUnloaded and Window.Closed then
+            if Window.OpenButtonMain and Window.IsOpenButtonEnabled ~= false then
+                pcall(function()
+                    Window.OpenButtonMain:Visible(true)
+                end)
+            end
+            if setQuickButtonsVisible then
+                pcall(setQuickButtonsVisible, true)
+            end
         end
     end)
 end)
@@ -145,6 +162,9 @@ Window:OnOpen(function()
             Window.OpenButtonMain:Visible(false)
         end
     end)
+    if setQuickButtonsVisible then
+        pcall(setQuickButtonsVisible, false)
+    end
 end)
 
 -- Topbar Tags
@@ -178,6 +198,14 @@ local Tabs = {
     Main = MainSection:Tab({
         Title = "Main",
         Icon = "solar:target-bold",
+    }),
+    PickUp = MainSection:Tab({
+        Title = "Pick Up",
+        Icon = "solar:box-bold",
+    }),
+    Store = MainSection:Tab({
+        Title = "Store",
+        Icon = "solar:bag-bold",
     }),
     ESP = MainSection:Tab({
         Title = "ESP",
@@ -651,6 +679,7 @@ end)
 
 MainTabSection:Slider({
     Title = "Hitbox Size",
+    Flag = "HitboxSize",
     Step = 1,
     Value = {
         Min = 3,
@@ -683,6 +712,7 @@ end
 
 local hitboxExpanderToggle = MainTabSection:Toggle({
     Title = "Head Hitbox Expander",
+    Flag = "HeadHitboxExpander",
     Value = false,
     Callback = function(state)
         setHitboxExpanderState(state)
@@ -695,6 +725,7 @@ local lastHitboxKeybindChange = 0
 pcall(function()
     MainTabSection:Keybind({
         Title = "Head Hitbox Shortcut",
+        Flag = "HeadHitboxShortcut",
         Value = "Q",
         Callback = function(key)
             local resolved = resolveKeyCode(key)
@@ -865,6 +896,7 @@ end)
 
 AutoTossSection:Toggle({
     Title = "Auto Toss",
+    Flag = "AutoToss",
     Value = false,
     Callback = function(state)
         isAutoTossActive = state
@@ -927,6 +959,7 @@ end
 
 tpWalkToggle = TpWalkSection:Toggle({
     Title = "TP Walk",
+    Flag = "TpWalk",
     Value = false,
     Callback = function(state)
         setTpWalkState(state)
@@ -936,6 +969,7 @@ tpWalkToggle = TpWalkSection:Toggle({
 pcall(function()
     TpWalkSection:Keybind({
         Title = "TP Walk Shortcut",
+        Flag = "TpWalkShortcut",
         Value = "CapsLock",
         Callback = function(key)
             local resolved = resolveKeyCode(key)
@@ -1117,6 +1151,7 @@ end
 
 NoSlowHmgSection:Toggle({
     Title = "No Slow Heavy Machine Gun",
+    Flag = "NoSlowHmg",
     Value = false,
     Callback = function(state)
         isNoSlowHmgActive = state
@@ -1146,6 +1181,32 @@ pcall(function()
         end
     end
 end)
+
+-- Safely reads health for both Humanoid NPCs and MockHumanoid (Configuration) targets
+local function getEntityHealth(entity)
+    if not entity or not entity.Parent then
+        return 0
+    end
+    local hum = entity:FindFirstChildOfClass("Humanoid") or entity:FindFirstChild("Humanoid")
+    if hum and hum:IsA("Humanoid") then
+        return hum.Health
+    end
+    local mockHum = entity:FindFirstChild("MockHumanoid")
+    if mockHum then
+        local attrHp = mockHum:GetAttribute("Health")
+        if type(attrHp) == "number" then
+            return attrHp
+        end
+        if mockHum:IsA("Humanoid") then
+            return mockHum.Health
+        end
+        local hpVal = mockHum:FindFirstChild("Health")
+        if hpVal and (hpVal:IsA("NumberValue") or hpVal:IsA("IntValue")) then
+            return hpVal.Value
+        end
+    end
+    return 0
+end
 
 -- --------------------------------------------------------
 -- Tab: Main -> Melee Aura Section (Any Melee Weapon, No Wall Check)
@@ -1228,13 +1289,13 @@ local function getMeleeAuraTargets(maxRange, maxHit, attackerChar)
             and not entity:GetAttribute("Untouchable")
             and (entity:GetAttribute("ProjectedHealth") or 100) > 0
             and not (HitboxModule and attackerChar and HitboxModule.OnSameTeam(attackerChar, entity)) then
-            local hum = entity:FindFirstChildOfClass("Humanoid") or entity:FindFirstChild("Humanoid") or entity:FindFirstChild("MockHumanoid")
-            if hum and hum.Health > 0 then
+            if getEntityHealth(entity) > 0 then
                 local targetPart = entity:FindFirstChild("HumanoidRootPart")
                     or entity.PrimaryPart
                     or entity:FindFirstChild("Torso")
                     or entity:FindFirstChild("Head")
                     or entity:FindFirstChildWhichIsA("BasePart")
+                    or entity:FindFirstChildWhichIsA("BasePart", true)
                 if targetPart and targetPart:IsA("BasePart") then
                     local dist = (targetPart.Position - origin).Magnitude
                     if dist <= maxRange then
@@ -1302,11 +1363,8 @@ task.spawn(function()
                 if not scriptUnloaded and isMeleeAuraActive and hitRemote and hitRemote:IsA("RemoteEvent") then
                     local aliveTargets = {}
                     for _, m in ipairs(targets) do
-                        if m and m.Parent and not m:GetAttribute("Dead") then
-                            local hum = m:FindFirstChildOfClass("Humanoid") or m:FindFirstChild("Humanoid") or m:FindFirstChild("MockHumanoid")
-                            if hum and hum.Health > 0 then
-                                table.insert(aliveTargets, m)
-                            end
+                        if m and m.Parent and not m:GetAttribute("Dead") and getEntityHealth(m) > 0 then
+                            table.insert(aliveTargets, m)
                         end
                     end
 
@@ -1326,6 +1384,7 @@ end)
 
 MeleeAuraSection:Toggle({
     Title = "Melee Aura",
+    Flag = "MeleeAura",
     Value = false,
     Callback = function(state)
         isMeleeAuraActive = state
@@ -1336,6 +1395,7 @@ MeleeAuraSection:Toggle({
 
 MeleeAuraSection:Slider({
     Title = "Attack Range",
+    Flag = "MeleeAuraRange",
     Step = 1,
     Value = {
         Min = 5,
@@ -1430,13 +1490,13 @@ local function getNearestVisibleShootTarget(maxRange, attackerChar, origin)
         if not entity:GetAttribute("Dead")
             and (entity:GetAttribute("ProjectedHealth") or 100) > 0
             and not (HitboxModule and attackerChar and HitboxModule.OnSameTeam(attackerChar, entity)) then
-            local hum = entity:FindFirstChildOfClass("Humanoid") or entity:FindFirstChild("Humanoid") or entity:FindFirstChild("MockHumanoid")
-            if hum and hum.Health > 0 then
+            if getEntityHealth(entity) > 0 then
                 local part = entity:FindFirstChild("Head")
                     or entity:FindFirstChild("Torso")
                     or entity:FindFirstChild("HumanoidRootPart")
                     or entity.PrimaryPart
                     or entity:FindFirstChildWhichIsA("BasePart")
+                    or entity:FindFirstChildWhichIsA("BasePart", true)
                 if part and part:IsA("BasePart") then
                     local dist = (part.Position - origin).Magnitude
                     if dist <= maxRange then
@@ -1579,6 +1639,7 @@ end)
 
 AutoShootSection:Toggle({
     Title = "Auto Shoot",
+    Flag = "AutoShoot",
     Value = false,
     Callback = function(state)
         isAutoShootActive = state
@@ -1587,6 +1648,7 @@ AutoShootSection:Toggle({
 
 AutoShootSection:Toggle({
     Title = "Auto Reload",
+    Flag = "AutoReload",
     Value = true,
     Callback = function(state)
         isAutoReloadActive = state
@@ -1595,6 +1657,7 @@ AutoShootSection:Toggle({
 
 AutoShootSection:Slider({
     Title = "Attack Range",
+    Flag = "AutoShootRange",
     Step = 5,
     Value = {
         Min = 10,
@@ -1611,6 +1674,522 @@ pcall(function()
         AutoShootSection:Open()
     end
 end)
+
+-- --------------------------------------------------------
+-- Shared Pickup & Backpack Store Helpers
+-- --------------------------------------------------------
+local PickUpRemote, AdjustBackpackRemote
+pcall(function()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local interaction = remotes and remotes:FindFirstChild("Interaction")
+    local tools = remotes and remotes:FindFirstChild("Tools")
+    PickUpRemote = interaction and interaction:FindFirstChild("PickUpItem")
+    AdjustBackpackRemote = tools and tools:FindFirstChild("AdjustBackpack")
+end)
+
+local isAutoPickupActive = false
+local isAutoStoreActive = false
+local autoEquipBackpack = false
+local autoPickupRange = 14
+local autoStoreRange = 14
+
+local pickupFilters = {
+    Ammo = true,
+    Food = false,
+    FuelForTool = true,
+    Medical = false,
+    Tools = false,
+}
+
+local storeFilters = {
+    Resource = true,
+    Fuel = true,
+    Food = false,
+    Ammo = false,
+}
+
+local recentItemAttempt = {}
+local lastLootUiUpdate = 0
+
+local function getBackpackTool(char)
+    if char then
+        for _, child in ipairs(char:GetChildren()) do
+            if child:IsA("Tool") and child:GetAttribute("ToolType") == "Backpack" then
+                return child, true
+            end
+        end
+    end
+    local bp = LocalPlayer:FindFirstChild("Backpack")
+    if bp then
+        for _, child in ipairs(bp:GetChildren()) do
+            if child:IsA("Tool") and child:GetAttribute("ToolType") == "Backpack" then
+                return child, false
+            end
+        end
+    end
+    return nil, false
+end
+
+local function getBackpackUsage(bpTool)
+    local capacity = 0
+    if bpTool and bpTool:FindFirstChild("Stats") then
+        capacity = bpTool.Stats:GetAttribute("Capacity") or 0
+    end
+    local count = 0
+    local storage = ReplicatedStorage:FindFirstChild("BackpackStorage")
+    if storage then
+        local uid = LocalPlayer.UserId
+        for _, item in ipairs(storage:GetChildren()) do
+            if item:GetAttribute("LastBackpack") == uid then
+                count += 1
+            end
+        end
+    end
+    return count, capacity
+end
+
+local function getDroppedItemPosition(item)
+    if not item then return nil end
+    local ok, pivot = pcall(function() return item:GetPivot() end)
+    if ok and pivot then
+        return pivot.Position
+    end
+    local part = item:IsA("BasePart") and item or item:FindFirstChildWhichIsA("BasePart", true)
+    return part and part.Position or nil
+end
+
+local function shouldPickUpDroppedItem(item, heldTool)
+    if not item or not item.Parent then return false end
+    local itemType = item:GetAttribute("ItemType")
+    local toolType = item:GetAttribute("ToolType")
+
+    if item:IsA("Tool") then
+        if toolType == "Medical" then
+            return pickupFilters.Medical
+        end
+        return pickupFilters.Tools
+    end
+
+    if item:GetAttribute("CanPickUp") then
+        if itemType == "Ammo" then return pickupFilters.Ammo end
+        if itemType == "Food" then return pickupFilters.Food end
+        return true
+    end
+
+    if itemType == "Fuel" and pickupFilters.FuelForTool and heldTool then
+        local stats = heldTool:FindFirstChild("Stats")
+        if stats and stats:GetAttribute("AmmoType") == "Fuel" then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function shouldStoreDroppedItem(item)
+    if not item or not item.Parent or item:IsA("Tool") then
+        return false
+    end
+    local itemType = item:GetAttribute("ItemType")
+    if itemType == "Resource" then return storeFilters.Resource end
+    if itemType == "Fuel" then return storeFilters.Fuel end
+    if itemType == "Food" then return storeFilters.Food end
+    if itemType == "Ammo" then return storeFilters.Ammo end
+    return false
+end
+
+local function findNearestDroppedItem(dropped, rootPos, maxRange, predicateFn)
+    local bestItem = nil
+    local bestDist = maxRange
+    for _, item in ipairs(dropped:GetChildren()) do
+        if not recentItemAttempt[item] and predicateFn(item) then
+            local pos = getDroppedItemPosition(item)
+            if pos then
+                local dist = (pos - rootPos).Magnitude
+                if dist <= bestDist then
+                    bestDist = dist
+                    bestItem = item
+                end
+            end
+        end
+    end
+    return bestItem
+end
+
+-- --------------------------------------------------------
+-- Tab: Pick Up (Auto Pickup Item)
+-- --------------------------------------------------------
+local PickUpSection = Tabs.PickUp:Section({ Title = "Auto Pickup Item", Opened = true })
+
+local autoPickupToggleRef = nil
+local autoStoreToggleRef = nil
+local refreshQuickButtons = nil
+
+local pickupStatusParagraph = PickUpSection:Paragraph({
+    Title = "Pickup Status",
+    Desc = "Auto Pickup: Disabled  •  Range: 14 studs",
+    Image = "solar:box-bold",
+    ImageSize = 20,
+})
+
+autoPickupToggleRef = PickUpSection:Toggle({
+    Title = "Auto Pickup",
+    Flag = "AutoPickup",
+    Value = false,
+    Callback = function(state)
+        isAutoPickupActive = state
+        pcall(function()
+            pickupStatusParagraph:SetDesc(string.format(
+                "Auto Pickup: %s  •  Range: %d studs",
+                isAutoPickupActive and "Enabled" or "Disabled",
+                autoPickupRange
+            ))
+        end)
+        if refreshQuickButtons then
+            refreshQuickButtons()
+        end
+    end,
+})
+
+PickUpSection:Slider({
+    Title = "Pickup Range",
+    Flag = "AutoPickupRange",
+    Step = 1,
+    Value = {
+        Min = 5,
+        Max = 70,
+        Default = 14,
+    },
+    Callback = function(value)
+        autoPickupRange = value
+        pcall(function()
+            pickupStatusParagraph:SetDesc(string.format(
+                "Auto Pickup: %s  •  Range: %d studs",
+                isAutoPickupActive and "Enabled" or "Disabled",
+                autoPickupRange
+            ))
+        end)
+    end,
+})
+
+PickUpSection:Toggle({ Title = "Pickup Ammo", Flag = "PickupAmmo", Value = true, Callback = function(v) pickupFilters.Ammo = v end })
+PickUpSection:Toggle({ Title = "Pickup Food", Flag = "PickupFood", Value = false, Callback = function(v) pickupFilters.Food = v end })
+PickUpSection:Toggle({ Title = "Refuel Held Fuel Tool", Flag = "PickupFuelForTool", Value = true, Callback = function(v) pickupFilters.FuelForTool = v end })
+PickUpSection:Toggle({ Title = "Pickup Medical Tools", Flag = "PickupMedical", Value = false, Callback = function(v) pickupFilters.Medical = v end })
+PickUpSection:Toggle({ Title = "Pickup Other Tools", Flag = "PickupTools", Value = false, Callback = function(v) pickupFilters.Tools = v end })
+
+pcall(function()
+    if PickUpSection.Open then
+        PickUpSection:Open()
+    end
+end)
+
+-- --------------------------------------------------------
+-- Tab: Store (Auto Store Backpack)
+-- --------------------------------------------------------
+local StoreSection = Tabs.Store:Section({ Title = "Auto Store Backpack", Opened = true })
+
+local storeStatusParagraph = StoreSection:Paragraph({
+    Title = "Backpack Status",
+    Desc = "Backpack: 0 / 0  •  Store: Disabled  •  Range: 14 studs",
+    Image = "solar:bag-bold",
+    ImageSize = 20,
+})
+
+local function updateStoreStatus(force)
+    local now = os.clock()
+    if not force and (now - lastLootUiUpdate) < 0.5 then return end
+    lastLootUiUpdate = now
+
+    local char = getLocalCharacter()
+    local bpTool = getBackpackTool(char)
+    local count, cap = getBackpackUsage(bpTool)
+    pcall(function()
+        storeStatusParagraph:SetDesc(string.format(
+            "Backpack: %d / %d  •  Store: %s  •  Range: %d studs",
+            count,
+            cap,
+            isAutoStoreActive and "Enabled" or "Disabled",
+            autoStoreRange
+        ))
+    end)
+end
+
+autoStoreToggleRef = StoreSection:Toggle({
+    Title = "Auto Store Backpack",
+    Flag = "AutoStore",
+    Value = false,
+    Callback = function(state)
+        isAutoStoreActive = state
+        updateStoreStatus(true)
+        if refreshQuickButtons then
+            refreshQuickButtons()
+        end
+    end,
+})
+
+StoreSection:Toggle({
+    Title = "Auto-Equip Backpack When Storing",
+    Flag = "AutoEquipBackpack",
+    Value = false,
+    Callback = function(state)
+        autoEquipBackpack = state
+    end,
+})
+
+StoreSection:Slider({
+    Title = "Store Range",
+    Flag = "AutoStoreRange",
+    Step = 1,
+    Value = {
+        Min = 5,
+        Max = 70,
+        Default = 14,
+    },
+    Callback = function(value)
+        autoStoreRange = value
+        updateStoreStatus(true)
+    end,
+})
+
+StoreSection:Toggle({ Title = "Store Resources", Flag = "StoreResource", Value = true, Callback = function(v) storeFilters.Resource = v end })
+StoreSection:Toggle({ Title = "Store Fuel", Flag = "StoreFuel", Value = true, Callback = function(v) storeFilters.Fuel = v end })
+StoreSection:Toggle({ Title = "Store Food", Flag = "StoreFood", Value = false, Callback = function(v) storeFilters.Food = v end })
+StoreSection:Toggle({ Title = "Store Ammo", Flag = "StoreAmmo", Value = false, Callback = function(v) storeFilters.Ammo = v end })
+
+StoreSection:Button({
+    Title = "Drop 1 Item From Backpack",
+    Callback = function()
+        if not AdjustBackpackRemote then return end
+        local char = getLocalCharacter()
+        local root = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
+        if root then
+            AdjustBackpackRemote:FireServer(nil, root.CFrame * CFrame.new(0, 0, -3))
+        end
+    end,
+})
+
+pcall(function()
+    if StoreSection.Open then
+        StoreSection:Open()
+    end
+end)
+
+task.spawn(function()
+    while not scriptUnloaded do
+        if isAutoPickupActive or isAutoStoreActive then
+            pcall(function()
+                local char = getLocalCharacter()
+                local hum = char and (char:FindFirstChildOfClass("Humanoid") or char:FindFirstChild("Humanoid"))
+                local root = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
+                local dropped = Workspace:FindFirstChild("DroppedItems")
+                if not char or not hum or not root or hum.Health <= 0 or not dropped then
+                    return
+                end
+
+                local now = os.clock()
+                for k, t in pairs(recentItemAttempt) do
+                    if not k.Parent or (now - t) > 1.0 then
+                        recentItemAttempt[k] = nil
+                    end
+                end
+
+                if isAutoPickupActive and PickUpRemote then
+                    local heldTool = char:FindFirstChildOfClass("Tool")
+                    local bestPickup = findNearestDroppedItem(dropped, root.Position, autoPickupRange, function(item)
+                        return shouldPickUpDroppedItem(item, heldTool)
+                    end)
+                    if bestPickup then
+                        recentItemAttempt[bestPickup] = now
+                        PickUpRemote:FireServer(bestPickup)
+                    end
+                end
+
+                if isAutoStoreActive and AdjustBackpackRemote then
+                    local bpTool, isEquipped = getBackpackTool(char)
+                    local count, cap = getBackpackUsage(bpTool)
+                    if bpTool and cap > 0 and count < cap then
+                        local bestStore = findNearestDroppedItem(dropped, root.Position, autoStoreRange, shouldStoreDroppedItem)
+                        if bestStore then
+                            if autoEquipBackpack and not isEquipped then
+                                hum:EquipTool(bpTool)
+                                task.wait(0.08)
+                            end
+                            recentItemAttempt[bestStore] = os.clock()
+                            AdjustBackpackRemote:FireServer(bestStore)
+                        end
+                    end
+                end
+            end)
+            updateStoreStatus(false)
+            task.wait(0.18)
+        else
+            updateStoreStatus(false)
+            task.wait(0.3)
+        end
+    end
+end)
+
+updateStoreStatus(true)
+
+-- --------------------------------------------------------
+-- Minimized Top-Right Draggable Quick Buttons (Auto Store / Auto Pick Up)
+-- --------------------------------------------------------
+local quickButtonsGui = nil
+do
+    local uiParent = (gethui and gethui())
+        or cloneref(game:GetService("CoreGui"))
+        or LocalPlayer:FindFirstChildOfClass("PlayerGui")
+
+    quickButtonsGui = Instance.new("ScreenGui")
+    quickButtonsGui.Name = "SypherHub_QuickButtons"
+    quickButtonsGui.ResetOnSpawn = false
+    quickButtonsGui.IgnoreGuiInset = true
+    quickButtonsGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    quickButtonsGui.DisplayOrder = 50
+    quickButtonsGui.Enabled = false
+    quickButtonsGui.Parent = uiParent
+
+    local function createQuickButton(labelText, defaultPos, onActivate)
+        local btn = Instance.new("TextButton")
+        btn.Name = labelText:gsub("%s+", "") .. "QuickBtn"
+        btn.AnchorPoint = Vector2.new(1, 0)
+        btn.Position = defaultPos
+        btn.Size = UDim2.fromOffset(146, 36)
+        btn.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+        btn.BackgroundTransparency = 0.08
+        btn.AutoButtonColor = false
+        btn.Text = ""
+        btn.Parent = quickButtonsGui
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 10)
+        corner.Parent = btn
+
+        local stroke = Instance.new("UIStroke")
+        stroke.Thickness = 1.5
+        stroke.Color = Color3.fromRGB(68, 72, 84)
+        stroke.Parent = btn
+
+        local dot = Instance.new("Frame")
+        dot.Size = UDim2.fromOffset(9, 9)
+        dot.AnchorPoint = Vector2.new(0, 0.5)
+        dot.Position = UDim2.new(0, 12, 0.5, 0)
+        dot.BackgroundColor3 = Color3.fromRGB(160, 165, 175)
+        dot.BorderSizePixel = 0
+        dot.Parent = btn
+
+        local dotCorner = Instance.new("UICorner")
+        dotCorner.CornerRadius = UDim.new(1, 0)
+        dotCorner.Parent = dot
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -30, 1, 0)
+        lbl.Position = UDim2.fromOffset(26, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.GothamBold
+        lbl.TextSize = 12
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextColor3 = Color3.fromRGB(235, 238, 245)
+        lbl.Text = labelText .. ": OFF"
+        lbl.Parent = btn
+
+        local dragging = false
+        local moved = false
+        local dragInput = nil
+        local dragStartPos = nil
+        local btnStartPos = nil
+
+        trackConnection(btn.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = true
+                moved = false
+                dragInput = input
+                dragStartPos = input.Position
+                btnStartPos = btn.Position
+            end
+        end))
+
+        trackConnection(UserInputService.InputChanged:Connect(function(input)
+            if not dragging then return end
+            if input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement then
+                local delta = input.Position - dragStartPos
+                if delta.Magnitude > 6 then
+                    moved = true
+                end
+                if moved then
+                    btn.Position = UDim2.new(
+                        btnStartPos.X.Scale,
+                        btnStartPos.X.Offset + delta.X,
+                        btnStartPos.Y.Scale,
+                        btnStartPos.Y.Offset + delta.Y
+                    )
+                end
+            end
+        end))
+
+        trackConnection(UserInputService.InputEnded:Connect(function(input)
+            if dragging and (input == dragInput
+                or input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch) then
+                dragging = false
+                if not moved then
+                    pcall(onActivate)
+                end
+            end
+        end))
+
+        return function(isOn)
+            if isOn then
+                stroke.Color = Color3.fromRGB(46, 229, 157)
+                dot.BackgroundColor3 = Color3.fromRGB(46, 229, 157)
+                lbl.TextColor3 = Color3.fromRGB(235, 255, 247)
+                lbl.Text = labelText .. ": ON"
+            else
+                stroke.Color = Color3.fromRGB(68, 72, 84)
+                dot.BackgroundColor3 = Color3.fromRGB(160, 165, 175)
+                lbl.TextColor3 = Color3.fromRGB(220, 224, 232)
+                lbl.Text = labelText .. ": OFF"
+            end
+        end
+    end
+
+    local setStoreQuickVisual = createQuickButton("Auto Store", UDim2.new(1, -16, 0, 56), function()
+        local target = not isAutoStoreActive
+        if autoStoreToggleRef and autoStoreToggleRef.Set then
+            autoStoreToggleRef:Set(target)
+        else
+            isAutoStoreActive = target
+            updateStoreStatus(true)
+            if refreshQuickButtons then refreshQuickButtons() end
+        end
+    end)
+
+    local setPickupQuickVisual = createQuickButton("Auto Pick Up", UDim2.new(1, -16, 0, 98), function()
+        local target = not isAutoPickupActive
+        if autoPickupToggleRef and autoPickupToggleRef.Set then
+            autoPickupToggleRef:Set(target)
+        else
+            isAutoPickupActive = target
+            if refreshQuickButtons then refreshQuickButtons() end
+        end
+    end)
+
+    refreshQuickButtons = function()
+        pcall(setStoreQuickVisual, isAutoStoreActive)
+        pcall(setPickupQuickVisual, isAutoPickupActive)
+    end
+
+    setQuickButtonsVisible = function(visible)
+        if quickButtonsGui and quickButtonsGui.Parent then
+            refreshQuickButtons()
+            quickButtonsGui.Enabled = (visible == true) and (not scriptUnloaded)
+        end
+    end
+
+    refreshQuickButtons()
+end
 
 -- --------------------------------------------------------
 -- Tab: ESP (Fuel ESP Section)
@@ -1831,6 +2410,7 @@ end)
 
 FuelESPSection:Toggle({
     Title = "FUEL ESP",
+    Flag = "FuelESP",
     Value = false,
     Callback = function(state)
         isFuelEspActive = state
@@ -1844,6 +2424,7 @@ FuelESPSection:Toggle({
 
 FuelESPSection:Dropdown({
     Title = "Select Fuel",
+    Flag = "SelectedFuels",
     Values = {
         "Fuel [Red]",
         "Refined Fuel [Blue]",
@@ -2013,6 +2594,7 @@ end)
 
 CratesESPSection:Toggle({
     Title = "Crates ESP",
+    Flag = "CratesESP",
     Value = false,
     Callback = function(state)
         isCratesEspActive = state
@@ -2150,6 +2732,7 @@ end
 
 PlayerTabSection:Toggle({
     Title = "Infinite Jump",
+    Flag = "InfiniteJump",
     Value = false,
     Callback = function(state)
         isInfJumpActive = state
@@ -2164,6 +2747,7 @@ PlayerTabSection:Toggle({
 
 PlayerTabSection:Toggle({
     Title = "Instant Use",
+    Flag = "InstantUse",
     Value = false,
     Callback = function(state)
         isInstantUseActive = state
@@ -2231,6 +2815,7 @@ local antiAfkToggleRef = nil
 
 antiAfkToggleRef = MiscSection:Toggle({
     Title = "Anti-AFK",
+    Flag = "AntiAFK",
     Value = false,
     Callback = function(state)
         if state then
@@ -2279,6 +2864,7 @@ end
 
 MiscSection:Toggle({
     Title = "Fullbright / Clear Night Vision",
+    Flag = "Fullbright",
     Value = false,
     Callback = function(state)
         setFullbright(state)
@@ -2346,6 +2932,7 @@ local KeybindSection = Tabs.Settings:Section({ Title = "UI Keybinds & Window Con
 
 KeybindSection:Keybind({
     Title = "Toggle UI Keybind",
+    Flag = "ToggleUIKeybind",
     Value = "RightShift",
     Callback = function(key)
         local resolved = resolveKeyCode(key)
@@ -2374,6 +2961,8 @@ KeybindSection:Button({
         isAutoTossActive = false
         isMeleeAuraActive = false
         isAutoShootActive = false
+        isAutoPickupActive = false
+        isAutoStoreActive = false
         isTpWalkActive = false
         isFuelEspActive = false
         isCratesEspActive = false
@@ -2391,6 +2980,11 @@ KeybindSection:Button({
         pcall(cleanupAllFuelEsp)
         pcall(cleanupAllCratesEsp)
         pcall(restoreAllHitboxes)
+        pcall(function()
+            if quickButtonsGui then
+                quickButtonsGui:Destroy()
+            end
+        end)
         pcall(function() Window:Destroy() end)
     end,
 })
@@ -2398,6 +2992,311 @@ KeybindSection:Button({
 pcall(function()
     if KeybindSection.Open then
         KeybindSection:Open()
+    end
+end)
+
+-- --------------------------------------------------------
+-- Tab: Settings -> Config Manager
+-- --------------------------------------------------------
+local ConfigSection = Tabs.Settings:Section({ Title = "Config Manager", Opened = true })
+
+local HttpService = cloneref(game:GetService("HttpService"))
+local ConfigManager = Window.ConfigManager
+local currentConfigName = "default"
+local activeConfigObj = nil
+local configDropdown = nil
+local autoLoadToggle = nil
+local syncingAutoLoadUi = false
+
+local configStatusParagraph = ConfigSection:Paragraph({
+    Title = "Config Status",
+    Desc = "Config: default  •  Auto Load: OFF",
+    Image = "solar:diskette-bold",
+    ImageSize = 20,
+})
+
+local function sanitizeConfigName(name)
+    local cleaned = tostring(name or ""):gsub("[^%w%-%_%s]", ""):match("^%s*(.-)%s*$")
+    if not cleaned or cleaned == "" then
+        return "default"
+    end
+    return cleaned
+end
+
+local function readConfigAutoLoadFlag(name)
+    if not ConfigManager or not ConfigManager.Path or not isfile or not readfile then
+        return false
+    end
+    local path = ConfigManager.Path .. name .. ".json"
+    if not isfile(path) then
+        return false
+    end
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(readfile(path))
+    end)
+    return ok and type(data) == "table" and data.__autoload == true
+end
+
+local function updateConfigStatus()
+    local isAuto = activeConfigObj and activeConfigObj.AutoLoad == true
+    pcall(function()
+        configStatusParagraph:SetDesc(string.format(
+            "Config: %s  •  Auto Load: %s",
+            tostring(currentConfigName),
+            isAuto and "ON" or "OFF"
+        ))
+    end)
+    if autoLoadToggle and not syncingAutoLoadUi then
+        syncingAutoLoadUi = true
+        pcall(function()
+            if autoLoadToggle.Set then
+                autoLoadToggle:Set(isAuto)
+            end
+        end)
+        syncingAutoLoadUi = false
+    end
+end
+
+local function getSavedConfigNames()
+    local list = {}
+    if ConfigManager then
+        local ok, all = pcall(function()
+            return ConfigManager:AllConfigs()
+        end)
+        if ok and type(all) == "table" then
+            for _, name in ipairs(all) do
+                table.insert(list, name)
+            end
+        end
+    end
+    if #list == 0 then
+        table.insert(list, currentConfigName)
+    elseif not table.find(list, currentConfigName) then
+        table.insert(list, 1, currentConfigName)
+    end
+    table.sort(list)
+    return list
+end
+
+local function refreshConfigDropdown()
+    if configDropdown and configDropdown.Refresh then
+        pcall(function()
+            configDropdown:Refresh(getSavedConfigNames())
+            if configDropdown.Select then
+                configDropdown:Select(currentConfigName)
+            end
+        end)
+    end
+end
+
+local function selectOrCreateConfig(name, shouldSaveIfNew)
+    if not ConfigManager then return nil end
+    local cleanName = sanitizeConfigName(name)
+    currentConfigName = cleanName
+    local isExisting = isfile and ConfigManager.Path and isfile(ConfigManager.Path .. cleanName .. ".json")
+    local cfg = ConfigManager:CreateConfig(cleanName)
+    if cfg then
+        activeConfigObj = cfg
+        if cfg.SetAsCurrent then
+            cfg:SetAsCurrent()
+        end
+        if not isExisting and shouldSaveIfNew then
+            pcall(function() cfg:Save() end)
+        end
+    end
+    updateConfigStatus()
+    return cfg
+end
+
+local configNameInput = ConfigSection:Input({
+    Title = "Config Name",
+    Placeholder = "Enter config name...",
+    Value = "default",
+    Callback = function(text)
+        local cleaned = sanitizeConfigName(text)
+        if cleaned ~= "" then
+            currentConfigName = cleaned
+        end
+    end,
+})
+
+configDropdown = ConfigSection:Dropdown({
+    Title = "Saved Configs",
+    Values = getSavedConfigNames(),
+    Value = currentConfigName,
+    AllowNone = false,
+    Callback = function(selected)
+        local name = type(selected) == "table" and selected[1] or selected
+        if name and name ~= "" then
+            currentConfigName = sanitizeConfigName(name)
+            selectOrCreateConfig(currentConfigName, false)
+            if configNameInput and configNameInput.Set then
+                pcall(function() configNameInput:Set(currentConfigName) end)
+            end
+        end
+    end,
+})
+
+ConfigSection:Button({
+    Title = "Create Config",
+    Icon = "solar:add-square-bold",
+    Callback = function()
+        local inputVal = configNameInput and configNameInput.Value or currentConfigName
+        local name = sanitizeConfigName(inputVal)
+        selectOrCreateConfig(name, true)
+        refreshConfigDropdown()
+    end,
+})
+
+ConfigSection:Button({
+    Title = "Save Config",
+    Icon = "solar:diskette-bold",
+    Callback = function()
+        local cfg = activeConfigObj or selectOrCreateConfig(currentConfigName, false)
+        if cfg then
+            pcall(function() cfg:Save() end)
+            refreshConfigDropdown()
+            updateConfigStatus()
+        end
+    end,
+})
+
+ConfigSection:Button({
+    Title = "Load Config",
+    Icon = "solar:folder-open-bold",
+    Callback = function()
+        local cfg = activeConfigObj or selectOrCreateConfig(currentConfigName, false)
+        if cfg then
+            pcall(function() cfg:Load() end)
+            updateConfigStatus()
+        end
+    end,
+})
+
+local function clearOtherAutoLoads(keepName)
+    if not ConfigManager or not ConfigManager.Path or not isfile or not readfile or not writefile then
+        return
+    end
+    for _, otherName in ipairs(getSavedConfigNames()) do
+        if otherName ~= keepName then
+            local path = ConfigManager.Path .. otherName .. ".json"
+            if isfile(path) then
+                local ok, data = pcall(function()
+                    return HttpService:JSONDecode(readfile(path))
+                end)
+                if ok and type(data) == "table" and data.__autoload then
+                    data.__autoload = false
+                    pcall(function()
+                        writefile(path, HttpService:JSONEncode(data))
+                    end)
+                end
+            end
+        end
+    end
+end
+
+autoLoadToggle = ConfigSection:Toggle({
+    Title = "Auto Load Config",
+    Value = false,
+    Callback = function(state)
+        if syncingAutoLoadUi then return end
+        local cfg = activeConfigObj or selectOrCreateConfig(currentConfigName, false)
+        if not cfg then return end
+
+        if state then
+            clearOtherAutoLoads(currentConfigName)
+            if cfg.SetAsCurrent then
+                cfg:SetAsCurrent()
+            end
+        end
+
+        pcall(function()
+            cfg:SetAutoLoad(state)
+            cfg:Save()
+        end)
+        refreshConfigDropdown()
+        updateConfigStatus()
+    end,
+})
+
+pcall(function()
+    if ConfigSection.Open then
+        ConfigSection:Open()
+    end
+end)
+
+-- --------------------------------------------------------
+-- Tab: Settings -> Theme Section (Last Section)
+-- --------------------------------------------------------
+local ThemeSection = Tabs.Settings:Section({ Title = "Theme", Opened = true })
+
+local availableThemes = {}
+pcall(function()
+    local themesTbl = WindUI:GetThemes()
+    if type(themesTbl) == "table" then
+        for themeName in pairs(themesTbl) do
+            table.insert(availableThemes, themeName)
+        end
+    end
+end)
+if #availableThemes == 0 then
+    availableThemes = { "Dark", "Light", "Rose", "Amber", "Emerald" }
+else
+    table.sort(availableThemes)
+end
+
+local currentThemeName = "Dark"
+pcall(function()
+    currentThemeName = WindUI:GetCurrentTheme() or "Dark"
+end)
+
+ThemeSection:Dropdown({
+    Title = "UI Theme",
+    Flag = "UITheme",
+    Values = availableThemes,
+    Value = currentThemeName,
+    AllowNone = false,
+    Callback = function(selected)
+        local themeName = type(selected) == "table" and selected[1] or selected
+        if themeName then
+            pcall(function()
+                WindUI:SetTheme(themeName)
+            end)
+        end
+    end,
+})
+
+pcall(function()
+    if ThemeSection.Open then
+        ThemeSection:Open()
+    end
+end)
+
+-- Startup: Auto-load any saved config marked with __autoload = true
+pcall(function()
+    if ConfigManager then
+        local autoLoaded = false
+        for _, name in ipairs(ConfigManager:AllConfigs() or {}) do
+            if readConfigAutoLoadFlag(name) then
+                currentConfigName = name
+                local cfg = selectOrCreateConfig(name, false)
+                if cfg then
+                    pcall(function() cfg:Load() end)
+                end
+                if configNameInput and configNameInput.Set then
+                    pcall(function() configNameInput:Set(name) end)
+                end
+                refreshConfigDropdown()
+                updateConfigStatus()
+                autoLoaded = true
+                break
+            end
+        end
+        if not autoLoaded then
+            selectOrCreateConfig(currentConfigName, false)
+            refreshConfigDropdown()
+            updateConfigStatus()
+        end
     end
 end)
 
