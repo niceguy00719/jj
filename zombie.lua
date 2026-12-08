@@ -98,6 +98,37 @@ do
     end
 end
 
+-- Register custom image-backed theme (matched to Bocchi sakura pink + sky-cyan + gold cube palette) and set Rose as default
+pcall(function()
+    if WindUI.AddTheme then
+        WindUI:AddTheme({
+            Name = "Bocchi",
+            Accent = Color3.fromHex("#F48FB1"),       -- Sakura pink hair / tracksuit
+            Primary = Color3.fromHex("#63C5F2"),      -- Sky-cyan hair cube & eyes
+            Dialog = Color3.fromHex("#332131"),       -- Soft plum-berry glass
+            Text = Color3.fromHex("#FFF4F7"),         -- Crisp blush white
+            Placeholder = Color3.fromHex("#E69DB6"),  -- Soft pastel pink hint text
+            Background = Color3.fromHex("#1F1520"),   -- Warm dark berry base for contrast behind artwork
+            Button = Color3.fromHex("#F06292"),       -- Vibrant sakura pink buttons
+            Toggle = Color3.fromHex("#F48FB1"),       -- Sakura pink active toggles
+            Icon = Color3.fromHex("#7BD3F7"),         -- Sky-cyan icons
+            Slider = Color3.fromHex("#63C5F2"),       -- Sky-cyan slider bar
+            SliderThumb = Color3.fromHex("#F7D454"),  -- Golden-yellow hair cube thumb
+            Checkbox = Color3.fromHex("#63C5F2"),     -- Sky-cyan checkboxes
+            ElementBackground = Color3.fromHex("#362232"),
+            ElementBackgroundTransparency = 0.35,
+            SectionBox = Color3.fromHex("#F9B8CB"),
+            SectionBoxBorder = Color3.fromHex("#F9B8CB"),
+            SectionBoxBorderTransparency = 0.7,
+            TabBorder = Color3.fromHex("#7BD3F7"),
+            TabBackgroundActiveTransparency = 0.82,
+        })
+    end
+    if WindUI.SetTheme then
+        WindUI:SetTheme("Rose")
+    end
+end)
+
 -- ========================================================
 -- 2. Create WindUI Window with Native OpenButton & Topbar
 -- ========================================================
@@ -106,6 +137,8 @@ local Window = WindUI:CreateWindow({
     Author = "Sypher Hub",
     Folder = "SypherHub_Zombie",
     Icon = "solar:danger-triangle-bold",
+    Background = "https://raw.githubusercontent.com/niceguy00719/jj/main/download%20(1).jpg",
+    BackgroundImageTransparency = 1,
     NewElements = true,
     HideSearchBar = false,
     ToggleKey = Enum.KeyCode.RightShift,
@@ -2943,6 +2976,68 @@ KeybindSection:Keybind({
     end,
 })
 
+local isUnlockCameraActive = false
+local camUnlockConns = {}
+local savedCamSettings = nil
+
+local function clearCamUnlockConns()
+    for _, conn in ipairs(camUnlockConns) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(camUnlockConns)
+end
+
+local function applyUnlockCameraState()
+    if not isUnlockCameraActive then return end
+    pcall(function()
+        if LocalPlayer.CameraMaxZoomDistance < 100000 then
+            LocalPlayer.CameraMaxZoomDistance = 100000
+        end
+        if LocalPlayer.CameraMinZoomDistance ~= 0.5 then
+            LocalPlayer.CameraMinZoomDistance = 0.5
+        end
+        if LocalPlayer.CameraMode ~= Enum.CameraMode.Classic then
+            LocalPlayer.CameraMode = Enum.CameraMode.Classic
+        end
+    end)
+end
+
+local function setUnlockCamera(enabled)
+    isUnlockCameraActive = enabled
+    clearCamUnlockConns()
+
+    if enabled then
+        if not savedCamSettings then
+            savedCamSettings = {
+                MaxZoom = LocalPlayer.CameraMaxZoomDistance,
+                MinZoom = LocalPlayer.CameraMinZoomDistance,
+                Mode = LocalPlayer.CameraMode,
+            }
+        end
+        applyUnlockCameraState()
+        for _, prop in ipairs({ "CameraMaxZoomDistance", "CameraMinZoomDistance", "CameraMode" }) do
+            table.insert(camUnlockConns, LocalPlayer:GetPropertyChangedSignal(prop):Connect(applyUnlockCameraState))
+        end
+    elseif savedCamSettings then
+        local prev = savedCamSettings
+        savedCamSettings = nil
+        pcall(function()
+            LocalPlayer.CameraMaxZoomDistance = prev.MaxZoom
+            LocalPlayer.CameraMinZoomDistance = prev.MinZoom
+            LocalPlayer.CameraMode = prev.Mode
+        end)
+    end
+end
+
+KeybindSection:Toggle({
+    Title = "Unlock Camera",
+    Flag = "UnlockCamera",
+    Value = false,
+    Callback = function(state)
+        setUnlockCamera(state)
+    end,
+})
+
 KeybindSection:Button({
     Title = "Minimize Window",
     Icon = "solar:minimize-square-bold",
@@ -2976,6 +3071,7 @@ KeybindSection:Button({
         pcall(disableInfJump)
         pcall(disableInstantUse)
         pcall(disableAntiAfk)
+        pcall(function() setUnlockCamera(false) end)
         pcall(function() setFullbright(false) end)
         pcall(cleanupAllFuelEsp)
         pcall(cleanupAllCratesEsp)
@@ -3089,6 +3185,78 @@ local function refreshConfigDropdown()
     end
 end
 
+local currentThemeName = "Rose"
+local bgImageTransparency = 0.45
+pcall(function()
+    currentThemeName = WindUI:GetCurrentTheme() or "Rose"
+end)
+local themeDropdownRef = nil
+local bgTransparencySliderRef = nil
+
+local function applySelectedTheme(themeName)
+    if not themeName or themeName == "" then return end
+    currentThemeName = themeName
+    pcall(function()
+        WindUI:SetTheme(themeName)
+    end)
+    pcall(function()
+        if Window.SetBackgroundImageTransparency then
+            Window:SetBackgroundImageTransparency(themeName == "Bocchi" and bgImageTransparency or 1)
+        end
+    end)
+end
+
+local function saveConfigWithTheme(cfg)
+    if not cfg then return end
+    pcall(function()
+        if cfg.Set then
+            cfg:Set("UITheme", currentThemeName)
+            cfg:Set("BgImageTransparency", bgImageTransparency)
+        end
+        cfg:Save()
+    end)
+end
+
+local function loadConfigWithTheme(cfg)
+    if not cfg then return end
+    local ok, custom = pcall(function()
+        return cfg:Load()
+    end)
+
+    local savedTheme = ok and type(custom) == "table" and custom.UITheme or nil
+    local savedTrans = ok and type(custom) == "table" and custom.BgImageTransparency or nil
+
+    local function syncThemeFromConfig()
+        if type(savedTrans) == "number" then
+            bgImageTransparency = savedTrans
+            if bgTransparencySliderRef and bgTransparencySliderRef.Set then
+                pcall(function() bgTransparencySliderRef:Set(savedTrans) end)
+            end
+        elseif bgTransparencySliderRef and bgTransparencySliderRef.Value and type(bgTransparencySliderRef.Value.Default) == "number" then
+            bgImageTransparency = bgTransparencySliderRef.Value.Default
+        end
+
+        local targetTheme = savedTheme
+        if (not targetTheme or targetTheme == "") and themeDropdownRef then
+            local raw = themeDropdownRef.Value
+            targetTheme = type(raw) == "table" and raw[1] or raw
+        end
+        if targetTheme and targetTheme ~= "" then
+            if themeDropdownRef and themeDropdownRef.Select then
+                pcall(function() themeDropdownRef:Select(targetTheme) end)
+            end
+            applySelectedTheme(targetTheme)
+        end
+    end
+
+    syncThemeFromConfig()
+    task.delay(0.06, function()
+        if not scriptUnloaded then
+            syncThemeFromConfig()
+        end
+    end)
+end
+
 local function selectOrCreateConfig(name, shouldSaveIfNew)
     if not ConfigManager then return nil end
     local cleanName = sanitizeConfigName(name)
@@ -3101,7 +3269,7 @@ local function selectOrCreateConfig(name, shouldSaveIfNew)
             cfg:SetAsCurrent()
         end
         if not isExisting and shouldSaveIfNew then
-            pcall(function() cfg:Save() end)
+            saveConfigWithTheme(cfg)
         end
     end
     updateConfigStatus()
@@ -3154,7 +3322,7 @@ ConfigSection:Button({
     Callback = function()
         local cfg = activeConfigObj or selectOrCreateConfig(currentConfigName, false)
         if cfg then
-            pcall(function() cfg:Save() end)
+            saveConfigWithTheme(cfg)
             refreshConfigDropdown()
             updateConfigStatus()
         end
@@ -3167,7 +3335,7 @@ ConfigSection:Button({
     Callback = function()
         local cfg = activeConfigObj or selectOrCreateConfig(currentConfigName, false)
         if cfg then
-            pcall(function() cfg:Load() end)
+            loadConfigWithTheme(cfg)
             updateConfigStatus()
         end
     end,
@@ -3212,8 +3380,8 @@ autoLoadToggle = ConfigSection:Toggle({
 
         pcall(function()
             cfg:SetAutoLoad(state)
-            cfg:Save()
         end)
+        saveConfigWithTheme(cfg)
         refreshConfigDropdown()
         updateConfigStatus()
     end,
@@ -3240,17 +3408,15 @@ pcall(function()
     end
 end)
 if #availableThemes == 0 then
-    availableThemes = { "Dark", "Light", "Rose", "Amber", "Emerald" }
+    availableThemes = { "Rose", "Bocchi", "Dark", "Light", "Amber", "Emerald" }
 else
+    if not table.find(availableThemes, "Bocchi") then
+        table.insert(availableThemes, "Bocchi")
+    end
     table.sort(availableThemes)
 end
 
-local currentThemeName = "Dark"
-pcall(function()
-    currentThemeName = WindUI:GetCurrentTheme() or "Dark"
-end)
-
-ThemeSection:Dropdown({
+themeDropdownRef = ThemeSection:Dropdown({
     Title = "UI Theme",
     Flag = "UITheme",
     Values = availableThemes,
@@ -3258,13 +3424,32 @@ ThemeSection:Dropdown({
     AllowNone = false,
     Callback = function(selected)
         local themeName = type(selected) == "table" and selected[1] or selected
-        if themeName then
+        applySelectedTheme(themeName)
+    end,
+})
+
+bgTransparencySliderRef = ThemeSection:Slider({
+    Title = "Background Image Transparency",
+    Flag = "BgImageTransparency",
+    Step = 0.05,
+    Value = {
+        Min = 0,
+        Max = 0.95,
+        Default = 0.45,
+    },
+    Callback = function(value)
+        bgImageTransparency = value
+        if currentThemeName == "Bocchi" then
             pcall(function()
-                WindUI:SetTheme(themeName)
+                if Window.SetBackgroundImageTransparency then
+                    Window:SetBackgroundImageTransparency(bgImageTransparency)
+                end
             end)
         end
     end,
 })
+
+applySelectedTheme(currentThemeName)
 
 pcall(function()
     if ThemeSection.Open then
@@ -3281,7 +3466,7 @@ pcall(function()
                 currentConfigName = name
                 local cfg = selectOrCreateConfig(name, false)
                 if cfg then
-                    pcall(function() cfg:Load() end)
+                    loadConfigWithTheme(cfg)
                 end
                 if configNameInput and configNameInput.Set then
                     pcall(function() configNameInput:Set(name) end)
