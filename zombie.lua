@@ -137,7 +137,7 @@ local Window = WindUI:CreateWindow({
     Author = "Sypher Hub",
     Folder = "SypherHub_Zombie",
     Icon = "solar:danger-triangle-bold",
-    Background = "https://raw.githubusercontent.com/niceguy00719/jj/main/download%20(1).jpg",
+    Background = "",
     BackgroundImageTransparency = 1,
     NewElements = true,
     HideSearchBar = false,
@@ -3193,6 +3193,38 @@ end)
 local themeDropdownRef = nil
 local bgTransparencySliderRef = nil
 
+local bocchiBgUrl = "https://raw.githubusercontent.com/niceguy00719/jj/main/download%20(1).jpg"
+local bocchiBgAsset = nil
+local bocchiBgLoading = false
+
+local function ensureBocchiBackgroundLoaded()
+    if bocchiBgAsset and Window.SetBackgroundImage then
+        pcall(function() Window:SetBackgroundImage(bocchiBgAsset) end)
+        return
+    end
+    if bocchiBgLoading or type(getcustomasset) ~= "function" then return end
+    bocchiBgLoading = true
+    task.spawn(function()
+        local filePath = "SypherHub_bocchi_bg.jpg"
+        if type(isfile) == "function" and type(writefile) == "function" and not isfile(filePath) then
+            pcall(function()
+                local data = game:HttpGet(bocchiBgUrl)
+                if type(data) == "string" and #data > 100 then
+                    writefile(filePath, data)
+                end
+            end)
+        end
+        local okAsset, asset = pcall(getcustomasset, filePath)
+        if okAsset and type(asset) == "string" and asset ~= "" then
+            bocchiBgAsset = asset
+            if not scriptUnloaded and currentThemeName == "Bocchi" and Window.SetBackgroundImage then
+                pcall(function() Window:SetBackgroundImage(asset) end)
+            end
+        end
+        bocchiBgLoading = false
+    end)
+end
+
 local function applySelectedTheme(themeName)
     if not themeName or themeName == "" then return end
     currentThemeName = themeName
@@ -3200,6 +3232,9 @@ local function applySelectedTheme(themeName)
         WindUI:SetTheme(themeName)
     end)
     pcall(function()
+        if themeName == "Bocchi" then
+            ensureBocchiBackgroundLoaded()
+        end
         if Window.SetBackgroundImageTransparency then
             Window:SetBackgroundImageTransparency(themeName == "Bocchi" and bgImageTransparency or 1)
         end
